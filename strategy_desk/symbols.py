@@ -33,3 +33,11 @@ def binance_candidates(hl_name: str) -> List[str]:
 def default_binance_symbol(sym: str) -> str:
     """Bestes Binance-Symbol ohne Registry (erste Kandidatin)."""
     return binance_candidates(sym)[0]
+
+
+def default_binance_spot_symbol(sym: str) -> str:
+    """Binance-Spot-Symbol: Spot hat keine 1000er-Kontrakte (kPEPE -> PEPEUSDT)."""
+    name = normalize_user_symbol(sym)
+    if len(name) > 1 and name[0] == "k" and name[1:].isupper():
+        name = name[1:]
+    return name + "USDT"

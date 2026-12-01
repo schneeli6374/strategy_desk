@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import os
 import time
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -19,7 +20,7 @@ import pandas as pd
 from . import config as _config
 from .config import Config, tf_ms
 from .net import DataError, HttpError, request_json
-from .symbols import default_binance_symbol, normalize_user_symbol
+from .symbols import default_binance_spot_symbol, default_binance_symbol, normalize_user_symbol
 
 __all__ = [
     "Bars",
@@ -486,6 +487,7 @@ def _write_csv(df: pd.DataFrame, path: Path) -> None:
 # ---------------------------------------------------------------------------
 SYN_ANNUAL_VOL = 0.60       # annualisierte Volatilitaet des Rauschens
 SYN_START_PRICE = 20000.0
+SYN_END = "2026-01-01"       # ohne start: Serie endet fest hier (deterministisch, nie in der Zukunft)
 SYN_REGIME_MIN = 30         # Mindestlaenge eines Drift-Regimes in Bars
 SYN_REGIME_MEAN_EXTRA = 90  # mittlere Zusatzlaenge (geometrisch) -> Mittel ca. 120 Bars
 SYN_DRIFT_FRAC = 0.30       # |Drift| je Bar = edge * 0.30 * sigma_bar (mal U(0.5, 1.5))
@@ -497,7 +499,7 @@ def make_synthetic(
     n_bars: int,
     seed: int,
     edge: Optional[float] = None,
-    start="2020-01-01",
+    start=None,
 ) -> pd.DataFrame:
     """Synthetischer Markt, deterministisch per numpy Generator(seed).
 
@@ -519,6 +521,9 @@ def make_synthetic(
     edge=0 oder None -> reiner Zufall (i.i.d.). Die Zufallszahlen werden unabhaengig
     vom edge immer gleich gezogen: gleicher seed = gleiches Rauschen, edge addiert nur
     die Drift.
+
+    Zeitachse: start=None -> die letzte Kerze oeffnet vor SYN_END (2026-01-01 UTC),
+    so entstehen auch bei 1d und vielen Bars keine Zeitstempel in der Zukunft.
 
     OHLC: open = vorheriger close, high/low = max/min(open, close) mal exp(+-|N|*sigma/2),
     also high >= max(open, close), low <= min(open, close), alle > 0. volume lognormal.
@@ -557,7 +562,10 @@ def make_synthetic(
     high = np.maximum(open_, close) * np.exp(wick_hi)
     low = np.minimum(open_, close) * np.exp(-wick_lo)
 
-    start_ms = _to_ms(start)
+    if start is None:
+        start_ms = _to_ms(SYN_END) - n * tf_ms(tf)
+    else:
+        start_ms = _to_ms(start)
     open_ms = start_ms + np.arange(n, dtype=np.int64) * tf_ms(tf)
     df = _frame(open_ms, open_, high, low, close, volume)
     df.attrs["synthetic"] = {"seed": int(seed), "edge": e, "tf": tf, "n_bars": n}
@@ -567,6 +575,14 @@ def make_synthetic(
 # ---------------------------------------------------------------------------
 # Cache + Hauptfunktion
 # ---------------------------------------------------------------------------
+def synthetic_seed_for(symbol: str, base_seed: int) -> int:
+    """Seed je Symbol: Basis-Seed + stabiler CRC32-Offset des Symbols.
+
+    So bekommt jedes Symbol eigene (aber reproduzierbare) Zufallsdaten.
+    """
+    return int(base_seed) + zlib.crc32(normalize_user_symbol(symbol).encode("utf-8")) % 1_000_000
+
+
 def cache_path(cfg: Config, source: str, symbol: str, tf: str) -> Path:
     """data/<source>_<SYMBOL>_<tf>.csv (SYMBOL im HL-Stil, z. B. BTC, kPEPE)."""
     return cfg.paths.data / ("%s_%s_%s.csv" % (source, normalize_user_symbol(symbol), tf))
@@ -594,7 +610,8 @@ def _make_fetcher(source: str, sym: str, cfg: Config, session, sleep):
             "%s, URL %s" % (bsym, BINANCE_PERP_URL),
         )
     if source == "binance_spot":
-        bsym = _binance_symbol(sym, cfg)
+        # Registry kennt nur Perps; Spot heisst z. B. PEPEUSDT statt 1000PEPEUSDT
+        bsym = default_binance_spot_symbol(sym)
         return (
             lambda a, b: fetch_binance_spot(bsym, tf, a, b, session=session, cfg=cfg, sleep=sleep),
             "%s, URL %s" % (bsym, " / ".join(BINANCE_SPOT_URLS)),
@@ -633,15 +650,15 @@ def load_bars(
     where = "%s (Quelle %s, tf %s)" % (sym, source, tf)
 
     if source == "synthetic":
-        df = clean(
-            make_synthetic(tf, cfg.data.synthetic_bars, cfg.data.synthetic_seed, cfg.data.synthetic_edge)
-        )
+        seed = synthetic_seed_for(sym, cfg.data.synthetic_seed)
+        df = clean(make_synthetic(tf, cfg.data.synthetic_bars, seed, cfg.data.synthetic_edge))
         if len(df) == 0:
             raise DataError("Keine Daten fuer %s" % where)
         path = cache_path(cfg, source, sym, tf)
         _write_csv(df, path)
         edge = cfg.data.synthetic_edge
-        notice = "Synthetische Daten (seed %d, edge %s) - kein echter Markt." % (
+        notice = "Synthetische Daten (seed %d = Basis %d + Symbol-Offset, edge %s) - kein echter Markt." % (
+            seed,
             cfg.data.synthetic_seed,
             "keiner" if not edge else "%g" % edge,
         )

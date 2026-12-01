@@ -463,7 +463,7 @@ def test_synthetic_reproducible_and_valid():
     c = data.make_synthetic("4h", 3000, seed=8, edge=0.5)
     assert not np.allclose(a["close"], c["close"])
     assert len(a) == 3000 and _ohlc_valid(a)
-    assert a.index.tz is not None and a.index[0] == pd.Timestamp("2020-01-01", tz="UTC")
+    assert a.index.tz is not None and a.index[-1] < pd.Timestamp(data.SYN_END, tz="UTC") and a.index[-1] + pd.Timedelta(hours=4) == pd.Timestamp(data.SYN_END, tz="UTC")
     assert (np.diff(data._index_ms(a)) == STEP).all()
     assert np.allclose(a["open"].to_numpy()[1:], a["close"].to_numpy()[:-1])
 
@@ -597,3 +597,28 @@ def test_load_bars_csv_source(tmp_path):
     cfg.data.csv_path = None
     with pytest.raises(DataError):
         data.load_bars("BTC", cfg)
+
+
+def test_synthetic_explicit_start_and_no_future_1d():
+    df = data.make_synthetic("4h", 10, seed=1, start="2020-01-01")
+    assert df.index[0] == pd.Timestamp("2020-01-01", tz="UTC")
+    big = data.make_synthetic("1d", 12000, seed=1)
+    assert big.index[-1] < pd.Timestamp(data.SYN_END, tz="UTC")
+
+
+def test_synthetic_differs_per_symbol_but_reproducible(tmp_path):
+    cfg = make_cfg(tmp_path, source="synthetic")
+    cfg.data.synthetic_bars = 500
+    btc1 = data.load_bars("BTC", cfg)
+    btc2 = data.load_bars("btc", cfg)
+    eth = data.load_bars("ETH", cfg)
+    assert np.array_equal(btc1.close, btc2.close)
+    assert not np.array_equal(btc1.close, eth.close)
+    assert data.synthetic_seed_for("BTC", 42) != data.synthetic_seed_for("ETH", 42)
+
+
+def test_spot_uses_spot_symbol_not_1000():
+    from strategy_desk import symbols
+    assert symbols.default_binance_spot_symbol("kPEPE") == "PEPEUSDT"
+    assert symbols.default_binance_spot_symbol("1000PEPEUSDT") == "PEPEUSDT"
+    assert symbols.default_binance_spot_symbol("btc") == "BTCUSDT"
