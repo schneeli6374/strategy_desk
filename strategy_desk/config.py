@@ -140,6 +140,13 @@ class LabConfig:
 
 
 @dataclass
+class SweepConfig:
+    """SPEC §5: Parameter-Sweep, Plateau-Mitte statt Spitze."""
+    min_frac_pf_gt_1: float = 0.5    # >= 50 % der Gitterzellen mit PF > 1
+    min_plateau_ratio: float = 0.6   # (geglaettet - Basis) / (Spitze - Basis) >= 0.6
+
+
+@dataclass
 class Config:
     paths: PathsConfig = field(default_factory=PathsConfig)
     net: NetConfig = field(default_factory=NetConfig)
@@ -147,6 +154,7 @@ class Config:
     registry: RegistryConfig = field(default_factory=RegistryConfig)
     engine: EngineConfig = field(default_factory=EngineConfig)
     lab: LabConfig = field(default_factory=LabConfig)
+    sweep: SweepConfig = field(default_factory=SweepConfig)
     # Platzhalter fuer spaetere Phasen (Flags laut SPEC §10 schon vorhanden)
     workers: int = 1
     train_days: int = 1460
@@ -181,6 +189,10 @@ class Config:
             raise ValueError("--leverage muss > 0 sein")
         if not 0 < self.lab.size_frac <= 1:
             raise ValueError("--size muss in (0, 1] liegen")
+        for name in ("min_frac_pf_gt_1", "min_plateau_ratio"):
+            val = getattr(self.sweep, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not 0.0 <= val <= 1.0:
+                raise ValueError("sweep.%s muss in [0, 1] liegen, nicht %r" % (name, val))
         if not 1 <= self.lab.months <= MAX_LAB_MONTHS:
             raise ValueError("--months muss zwischen 1 und %d liegen" % MAX_LAB_MONTHS)
         return self
