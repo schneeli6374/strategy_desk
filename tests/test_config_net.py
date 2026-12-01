@@ -155,3 +155,40 @@ def test_kpepe_maps_to_1000pepe():
     assert symbols.default_binance_symbol("kPEPE") == "1000PEPEUSDT"
     assert symbols.binance_candidates("kPEPE")[0] == "1000PEPEUSDT"
     assert symbols.default_binance_symbol("BTC") == "BTCUSDT"
+
+
+# ---------------------------------------------------------------- Phase 2: Engine/Lab-Config
+def test_engine_defaults_spec3():
+    e = C.Config().engine
+    assert (e.fee_bp, e.slippage_bp, e.funding_bp_8h, e.pf_cap, e.objective) == (4.5, 2.0, 1.0, 20.0, "pf")
+    assert e.cost_per_side == pytest.approx(0.00065)
+    assert e.funding_per_bar("8h") == pytest.approx(1e-4)
+    assert e.funding_per_bar("4h") == pytest.approx(0.5e-4)
+    assert e.funding_per_bar("1d") == pytest.approx(3e-4)
+
+
+def test_lab_defaults_spec3():
+    lab = C.Config().lab
+    assert (lab.strategy, lab.capital, lab.leverage, lab.size_frac, lab.months) == ("hold", 1000.0, 2.0, 0.95, 12)
+
+
+def test_lab_flags_and_objective():
+    a = ns(strategy="hold", capital=500.0, leverage=3.0, size=0.5, months=6, objective="sharpe")
+    cfg = C.config_from_args(a)
+    assert (cfg.lab.capital, cfg.lab.leverage, cfg.lab.size_frac, cfg.lab.months) == (500.0, 3.0, 0.5, 6)
+    assert cfg.engine.objective == "sharpe"
+
+
+@pytest.mark.parametrize("kw", [
+    dict(objective="cagr"), dict(capital=0.0), dict(leverage=-1.0), dict(size=1.5), dict(size=0.0), dict(months=0),
+])
+def test_lab_engine_validation(kw):
+    with pytest.raises(ValueError):
+        C.config_from_args(ns(**kw))
+
+
+def test_set_engine_costs():
+    cfg = C.config_from_args(ns(set=["engine.fee_bp=0", "engine.slippage_bp=0", "engine.funding_bp_8h=0"]))
+    assert cfg.engine.cost_per_side == 0.0 and cfg.engine.funding_per_bar("4h") == 0.0
+    with pytest.raises(ValueError):
+        C.config_from_args(ns(set=["engine.fee_bp=-1"]))
