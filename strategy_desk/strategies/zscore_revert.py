@@ -50,6 +50,8 @@ def positions(bars: Any, params: Dict[str, Any]) -> np.ndarray:
 
 TEMPLATE = Template(
     name="zscore_revert",
+    # Bekannte Grenze: mit ddof=1 gilt |z| <= (n-1)/sqrt(n); fuer n=10 ist z=3.0 unerreichbar
+    # (Zelle n=10/z=3.0 handelt nie, PF 0). Achsen bleiben laut Vertrag/SPEC-Phasenplan.
     axes={"n": (10, 20, 30, 50, 80, 120), "z": (1.0, 1.5, 2.0, 2.5, 3.0)},
     defaults={"n": 20, "z": 2.0},
     positions=positions,

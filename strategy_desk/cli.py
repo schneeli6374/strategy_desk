@@ -176,7 +176,7 @@ def _backtest_templates_text() -> str:
                 _fmt_num(vals[0]), _fmt_num(vals[-1])))
     lines += [
         "Fehlende Parameter = Standardwert; Werte ausserhalb des Bereichs oder unbekannte",
-        "Namen -> Fehler (Exit-Code 1). ema_cross: slow = round(fast * mult).",
+        "Namen -> Fehler (Exit-Code 1). ema_cross: slow = fast * mult kaufmaennisch gerundet.",
     ]
     return "\n".join(lines)
 

@@ -225,6 +225,16 @@ class SweepResult:
         return tuple(int(c) for c in np.unravel_index(self.chosen_idx, self.shape))
 
     @property
+    def at_border(self) -> bool:
+        """True, wenn die Wahl auf dem Rand einer Achse (Laenge > 1) liegt.
+
+        Dann kann das eigentliche Plateau ausserhalb des Gitters liegen (Edge-Padding
+        gibt Randzellen mehr Eigengewicht) - Hinweis fuer den Menschen, kein Ablehnungsgrund.
+        """
+        cell = self.chosen_cell
+        return any(n > 1 and c in (0, n - 1) for c, n in zip(cell, self.shape))
+
+    @property
     def peak_idx(self) -> int:
         """Flacher Index der rohen Spitze (Gleichstand -> erster Index)."""
         return int(np.argmax(self.metric_grid))
@@ -523,6 +533,8 @@ def format_sweep(res: SweepResult) -> str:
             "Plateau-Quote: %.2f = (geglaettet - %g) / (Spitze - %g)" % (res.ratio, res.base, res.base)
         )
     lines.append("Anteil Zellen mit PF > 1: %.1f %%" % (100.0 * res.frac_pf_gt_1))
+    if res.at_border:
+        lines.append("Hinweis: Wahl am Gitterrand - das Plateau kann ausserhalb des Gitters liegen.")
     if res.plateau_ok:
         lines.append("Urteil: Plateau ok")
     else:

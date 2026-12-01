@@ -458,3 +458,22 @@ def test_sweep_real_template_tsmom():
     format_sweep(res).encode("ascii")
     with pytest.raises(ValueError):
         sweep(bars, "gibt_es_nicht", ec, CFG)
+
+
+def test_at_border_hint():
+    from strategy_desk import sweep as sw
+    from strategy_desk.config import EngineConfig, SweepConfig
+    from strategy_desk.engine import param_grid
+    grid, shape = param_grid({"a": (1, 2, 3, 4, 5)})
+    rng = np.random.default_rng(0)
+    base = rng.normal(0, 0.01, size=400)
+    # Drift faellt von Zelle 0 nach Zelle 4 -> geglaettete Wahl am Rand (Zelle 0)
+    R = np.vstack([base + d for d in (0.004, 0.003, 0.002, 0.001, 0.0)])
+    res = sw.sweep_matrix(R, grid, shape, "pf", 2190.0, EngineConfig(), SweepConfig())
+    assert res.chosen_cell == (0,) and res.at_border
+    assert "Gitterrand" in sw.format_sweep(res)
+    # Maximum in der Mitte -> kein Randhinweis
+    R2 = np.vstack([base + d for d in (0.0, 0.002, 0.004, 0.002, 0.0)])
+    res2 = sw.sweep_matrix(R2, grid, shape, "pf", 2190.0, EngineConfig(), SweepConfig())
+    assert res2.chosen_cell == (2,) and not res2.at_border
+    assert "Gitterrand" not in sw.format_sweep(res2)

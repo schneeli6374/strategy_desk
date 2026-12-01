@@ -23,7 +23,7 @@ def slow_span(fast: int, mult: float) -> int:
     """slow = int(floor(fast * mult + 0.5)); slow <= fast -> ValueError."""
     slow = int(math.floor(fast * mult + 0.5))
     if slow <= fast:
-        raise ValueError("ema_cross: slow = round(fast * mult) = %d muss groesser als fast = %d sein"
+        raise ValueError("ema_cross: slow = fast * mult (gerundet) = %d muss groesser als fast = %d sein"
                          % (slow, fast))
     return slow
 
@@ -49,6 +49,6 @@ TEMPLATE = Template(
     edge="Trends halten laenger an als zufaellig erwartet (Herdenverhalten, langsame "
          "Informationsverarbeitung).",
     who_loses="Spaete Gegentrend-Haendler und Mean-Reversion-Positionen, die gegen den Trend nachkaufen.",
-    description="Long/Short-Flip bei Kreuzung von EMA(fast) und EMA(slow), slow = round(fast * mult); "
+    description="Long/Short-Flip bei Kreuzung von EMA(fast) und EMA(slow), slow = fast * mult kaufmaennisch gerundet; "
                 "Warm-up flat bis slow - 1.",
 )
