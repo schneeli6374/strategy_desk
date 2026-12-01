@@ -258,10 +258,12 @@ def test_short_liquidation():
 def test_liquidation_by_closing_costs_opens_nothing():
     # Hebel 100: N = 100000, Kosten 65 -> 935, qty 1000; 100 -> 99.1: -900 -> 35
     # Flip an t1: Schlusskosten 1000*99.1*0.00065 = 64.415 > 35 -> Equity 0, kein Short
+    # bezahlt werden kann nur, was da ist: Schlusskosten auf 35 begrenzt
     lab_cfg = LabConfig(capital=1000.0, leverage=100.0, size_frac=1.0)
     res = run([100.0, 99.1, 99.1], [1, -1, -1], lab_cfg=lab_cfg, eng=COST_ONLY)
     assert res.liquidated and res.final_equity == 0.0
-    assert res.fees_paid == approx(65.0 + 64.415)
+    assert res.fees_paid == approx(65.0 + 35.0)
+    assert res.fee_part + res.slippage_part == approx(res.fees_paid)
     assert len(res.trades) == 1 and res.trades[0]["reason"] == "flip"
     assert res.trades[0]["pnl"] == approx(-1000.0)
     assert res.open_position is None

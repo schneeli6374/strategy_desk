@@ -4,6 +4,7 @@ Spaetere Phasen ergaenzen eigene Dataclasses (Engine, Gates, Paper, Risiko).
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -106,6 +107,7 @@ class RegistryConfig:
 
 
 OBJECTIVES = ("pf", "sharpe")
+MAX_LAB_MONTHS = 1200  # 100 Jahre - alles darueber ist ein Tippfehler
 
 
 @dataclass
@@ -161,6 +163,13 @@ class Config:
             raise ValueError("--workers muss >= 1 sein")
         if self.engine.objective not in OBJECTIVES:
             raise ValueError("Optimierungsziel muss pf oder sharpe sein, nicht '%s'" % self.engine.objective)
+        # nie mit erfundenen Zahlen rechnen: NaN/inf werden sofort abgelehnt (SPEC §0)
+        for sect, names in (("engine", ("fee_bp", "slippage_bp", "funding_bp_8h", "pf_cap")),
+                            ("lab", ("capital", "leverage", "size_frac"))):
+            for name in names:
+                val = getattr(getattr(self, sect), name)
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                    raise ValueError("%s.%s muss eine endliche Zahl sein, nicht %r" % (sect, name, val))
         for name in ("fee_bp", "slippage_bp", "funding_bp_8h"):
             if getattr(self.engine, name) < 0:
                 raise ValueError("engine.%s darf nicht negativ sein" % name)
@@ -172,8 +181,8 @@ class Config:
             raise ValueError("--leverage muss > 0 sein")
         if not 0 < self.lab.size_frac <= 1:
             raise ValueError("--size muss in (0, 1] liegen")
-        if self.lab.months < 1:
-            raise ValueError("--months muss >= 1 sein")
+        if not 1 <= self.lab.months <= MAX_LAB_MONTHS:
+            raise ValueError("--months muss zwischen 1 und %d liegen" % MAX_LAB_MONTHS)
         return self
 
 

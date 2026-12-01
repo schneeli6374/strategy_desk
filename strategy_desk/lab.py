@@ -27,7 +27,7 @@ import numpy as np
 import pandas as pd
 
 from . import metrics
-from .config import Config, EngineConfig, LabConfig
+from .config import MAX_LAB_MONTHS, Config, EngineConfig, LabConfig
 from .net import DataError
 
 __all__ = [
@@ -141,6 +141,8 @@ def window_info(bars, months: int) -> Dict[str, Any]:
     if isinstance(months, bool) or not isinstance(months, (int, np.integer)) or int(months) < 1:
         raise ValueError("months muss eine ganze Zahl >= 1 sein, nicht %r" % (months,))
     months = int(months)
+    if months > MAX_LAB_MONTHS:
+        raise ValueError("months zu gross: %d (hoechstens %d)" % (months, MAX_LAB_MONTHS))
     n = len(bars)
     if n < 2:
         raise DataError("zu wenige Bars fuer einen Backtest: %d (mindestens 2)" % n)
@@ -244,6 +246,18 @@ def _validate_positions(pos, n: int) -> np.ndarray:
     return arr
 
 
+def _check_engine_cfg(engine_cfg: EngineConfig, tf: str) -> None:
+    """Kosten/Funding muessen endlich sein (gleiche Regel wie engine._cost_and_funding)."""
+    for name in ("fee_bp", "slippage_bp", "funding_bp_8h"):
+        val = getattr(engine_cfg, name)
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise ValueError("engine.%s muss eine endliche Zahl sein, nicht %r" % (name, val))
+    if engine_cfg.fee_bp < 0 or engine_cfg.slippage_bp < 0:
+        raise ValueError("Fee und Slippage duerfen nicht negativ sein")
+    if not math.isfinite(engine_cfg.funding_per_bar(tf)):
+        raise ValueError("Funding je Bar muss endlich sein")
+
+
 def _check_lab_cfg(lab_cfg: LabConfig) -> None:
     for name in ("capital", "leverage", "size_frac"):
         val = getattr(lab_cfg, name)
@@ -273,11 +287,21 @@ class _Book:
         self.liquidated = False
 
     def _pay_side(self, notional: float) -> float:
-        """Kosten einer Seite (Fee + Slippage) auf das gehandelte Notional."""
-        cost = self.cps * notional
+        """Kosten einer Seite (Fee + Slippage) auf das gehandelte Notional.
+
+        Es kann nie mehr bezahlt werden, als an Equity vorhanden ist: uebersteigen die
+        Kosten die Equity (nur bei extremem Hebel), wird auf die Equity begrenzt und
+        fee_part/slippage_part anteilig gekuerzt. So ist fees_paid immer der tatsaechlich
+        abgezogene Betrag.
+        """
+        if not math.isfinite(notional):
+            raise ValueError("Notional nicht endlich (%r) - Kapital/Hebel zu gross?" % notional)
+        full = self.cps * notional
+        cost = min(full, max(self.equity, 0.0))
+        scale = cost / full if full > 0.0 else 0.0
         self.fees += cost
-        self.fee_part += self.fee_rate * notional
-        self.slip_part += self.slip_rate * notional
+        self.fee_part += self.fee_rate * notional * scale
+        self.slip_part += self.slip_rate * notional * scale
         self.equity -= cost
         return cost
 
@@ -336,6 +360,9 @@ class _Book:
         Equity kann nicht unter 0 fallen), damit gilt: capital + Summe Trade-PnL
         (+ PnL der offenen Position) == final_equity. Danach kein Handel mehr.
         """
+        if not math.isfinite(self.equity):
+            # nie als Liquidation verbuchen: das waere eine erfundene Zahl (SPEC §0)
+            raise ValueError("Equity nicht endlich (%r) - Eingaben (Kosten, Kapital, Hebel) pruefen" % self.equity)
         if self.equity > 0.0:
             return
         excess = self.equity  # <= 0
@@ -402,6 +429,7 @@ def lab_backtest(
     n = len(close_all)
     p = _validate_positions(pos, n)
     _check_lab_cfg(lab_cfg)
+    _check_engine_cfg(engine_cfg, bars.tf)
     if end is None:
         end = n
     for name, val in (("start", start), ("end", end)):

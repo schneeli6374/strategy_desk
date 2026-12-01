@@ -79,6 +79,7 @@ class Bars:
         meta: Optional[Dict[str, Any]] = None,
     ):
         _config.tf_hours(tf)  # validiert den Timeframe
+        self.cache: Dict[Any, Any] = {}
         self.df = df
         self.symbol = symbol
         self.tf = tf
@@ -86,7 +87,20 @@ class Bars:
         self.meta: Dict[str, Any] = {"cache": None, "path": None, "notice": None}
         if meta:
             self.meta.update(meta)
-        self.cache: Dict[Any, Any] = {}
+
+    @property
+    def df(self) -> pd.DataFrame:
+        return self._df
+
+    @df.setter
+    def df(self, value: pd.DataFrame) -> None:
+        """Neue Daten -> Indikator-Cache leeren (sonst lieferten Indikatoren alte Werte).
+
+        Werte des DataFrames bitte nie in-place aendern; fuer veraenderte Daten
+        (z. B. Permutationen in Phase 4) immer ein neues Bars-Objekt bauen.
+        """
+        self._df = value
+        self.cache.clear()
 
     def _col(self, name: str) -> np.ndarray:
         return self.df[name].to_numpy(dtype=np.float64)
