@@ -147,6 +147,26 @@ class SweepConfig:
 
 
 @dataclass
+class GateConfig:
+    """SPEC §6: Schwellen der 4 Gates (Gate 3/4 folgen in Phase 4b)."""
+    wf_min_days: int = 365          # Walk-forward-Bereich mindestens 1 Jahr, sonst insufficient_data
+    g1_min_pf: float = 1.15
+    g1_min_sharpe: float = 0.8
+    g1_min_trades: int = 30
+    g1_max_pf: float = 3.0          # darueber: Verdacht auf Leak / auswendig gelerntes Rauschen
+    g1_max_sharpe: float = 4.0
+    g2_alpha: float = 0.01          # Gate 2 bestanden bei p < 1 %
+    seed: int = 12345               # Basis-Seed der Permutationen (Seed_i = seed + i)
+    chunk_size: int = 50            # feste Blockgroesse fuer Fortschritt/fruehen Abbruch (unabhaengig von --workers)
+
+
+@dataclass
+class ResearchConfig:
+    """Befehl research: welche Templates (leer = alle registrierten)."""
+    templates: List[str] = field(default_factory=list)
+
+
+@dataclass
 class Config:
     paths: PathsConfig = field(default_factory=PathsConfig)
     net: NetConfig = field(default_factory=NetConfig)
@@ -155,6 +175,8 @@ class Config:
     engine: EngineConfig = field(default_factory=EngineConfig)
     lab: LabConfig = field(default_factory=LabConfig)
     sweep: SweepConfig = field(default_factory=SweepConfig)
+    gates: GateConfig = field(default_factory=GateConfig)
+    research: ResearchConfig = field(default_factory=ResearchConfig)
     # Platzhalter fuer spaetere Phasen (Flags laut SPEC §10 schon vorhanden)
     workers: int = 1
     train_days: int = 1460
@@ -193,6 +215,22 @@ class Config:
             val = getattr(self.sweep, name)
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not 0.0 <= val <= 1.0:
                 raise ValueError("sweep.%s muss in [0, 1] liegen, nicht %r" % (name, val))
+        g = self.gates
+        for name in ("g1_min_pf", "g1_min_sharpe", "g1_max_pf", "g1_max_sharpe", "g2_alpha"):
+            val = getattr(g, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError("gates.%s muss eine endliche Zahl sein, nicht %r" % (name, val))
+        if not 0.0 < g.g2_alpha < 1.0:
+            raise ValueError("gates.g2_alpha muss in (0, 1) liegen")
+        if g.g1_max_pf < g.g1_min_pf or g.g1_max_sharpe < g.g1_min_sharpe:
+            raise ValueError("gates: Obergrenzen muessen >= Untergrenzen sein")
+        for name in ("wf_min_days", "g1_min_trades", "chunk_size"):
+            if int(getattr(g, name)) < 1:
+                raise ValueError("gates.%s muss >= 1 sein" % name)
+        if self.train_days < 1:
+            raise ValueError("--train-days muss >= 1 sein")
+        if self.perm2 < 1 or self.perm4 < 1:
+            raise ValueError("--perm2/--perm4 muessen >= 1 sein")
         if not 1 <= self.lab.months <= MAX_LAB_MONTHS:
             raise ValueError("--months muss zwischen 1 und %d liegen" % MAX_LAB_MONTHS)
         return self
@@ -283,7 +321,11 @@ def config_from_args(args) -> Config:
             setattr(cfg, name, int(g(name)))
     # Phase 2: Lab-Backtest und Optimierungsziel
     if g("strategy") is not None:
-        cfg.lab.strategy = str(g("strategy"))
+        # research/nightly/recheck: Template-Auswahl (Komma-Liste erlaubt); backtest: Lab-Strategie
+        if g("command") in ("research", "nightly", "recheck"):
+            cfg.research.templates = [x.strip() for x in str(g("strategy")).split(",") if x.strip()]
+        else:
+            cfg.lab.strategy = str(g("strategy"))
     if g("capital") is not None:
         cfg.lab.capital = float(g("capital"))
     if g("leverage") is not None:
