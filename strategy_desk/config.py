@@ -105,12 +105,46 @@ class RegistryConfig:
     overrides: Dict[str, str] = field(default_factory=dict)
 
 
+OBJECTIVES = ("pf", "sharpe")
+
+
+@dataclass
+class EngineConfig:
+    """SPEC §3: Kosten, Funding, Metriken (deterministische Engine)."""
+    fee_bp: float = 4.5            # Fee je Seite in Basispunkten auf den Umsatz |delta position|
+    slippage_bp: float = 2.0       # Slippage je Seite in Basispunkten
+    funding_bp_8h: float = 1.0     # Funding je 8 h in bp; Long zahlt, Short erhaelt
+    pf_cap: float = 20.0           # Profit Factor wird hier gedeckelt
+    objective: str = "pf"          # Optimierungsziel: pf (Standard) oder sharpe
+
+    @property
+    def cost_per_side(self) -> float:
+        """Fee + Slippage je Seite als Anteil (4.5 bp + 2 bp = 0.00065)."""
+        return (self.fee_bp + self.slippage_bp) / 1e4
+
+    def funding_per_bar(self, tf: str) -> float:
+        """Funding-Drift je Bar als Anteil, skaliert mit der Bar-Laenge (tf_hours / 8)."""
+        return self.funding_bp_8h / 1e4 * tf_hours(tf) / 8.0
+
+
+@dataclass
+class LabConfig:
+    """SPEC §3 Lab-Backtest (Befehl backtest)."""
+    strategy: str = "hold"         # bis Phase 3 nur der Platzhalter hold (immer long)
+    capital: float = 1000.0
+    leverage: float = 2.0
+    size_frac: float = 0.95        # Positionsgroesse = Anteil des freien Kapitals (vor Hebel)
+    months: int = 12               # Fenster: letzte N Monate
+
+
 @dataclass
 class Config:
     paths: PathsConfig = field(default_factory=PathsConfig)
     net: NetConfig = field(default_factory=NetConfig)
     data: DataConfig = field(default_factory=DataConfig)
     registry: RegistryConfig = field(default_factory=RegistryConfig)
+    engine: EngineConfig = field(default_factory=EngineConfig)
+    lab: LabConfig = field(default_factory=LabConfig)
     # Platzhalter fuer spaetere Phasen (Flags laut SPEC §10 schon vorhanden)
     workers: int = 1
     train_days: int = 1460
@@ -125,6 +159,21 @@ class Config:
         tf_hours(self.data.tf)
         if self.workers < 1:
             raise ValueError("--workers muss >= 1 sein")
+        if self.engine.objective not in OBJECTIVES:
+            raise ValueError("Optimierungsziel muss pf oder sharpe sein, nicht '%s'" % self.engine.objective)
+        for name in ("fee_bp", "slippage_bp", "funding_bp_8h"):
+            if getattr(self.engine, name) < 0:
+                raise ValueError("engine.%s darf nicht negativ sein" % name)
+        if self.engine.pf_cap <= 0:
+            raise ValueError("engine.pf_cap muss > 0 sein")
+        if self.lab.capital <= 0:
+            raise ValueError("--capital muss > 0 sein")
+        if self.lab.leverage <= 0:
+            raise ValueError("--leverage muss > 0 sein")
+        if not 0 < self.lab.size_frac <= 1:
+            raise ValueError("--size muss in (0, 1] liegen")
+        if self.lab.months < 1:
+            raise ValueError("--months muss >= 1 sein")
         return self
 
 
@@ -211,5 +260,18 @@ def config_from_args(args) -> Config:
     for name in ("workers", "train_days", "perm2", "perm4"):
         if g(name) is not None:
             setattr(cfg, name, int(g(name)))
+    # Phase 2: Lab-Backtest und Optimierungsziel
+    if g("strategy") is not None:
+        cfg.lab.strategy = str(g("strategy"))
+    if g("capital") is not None:
+        cfg.lab.capital = float(g("capital"))
+    if g("leverage") is not None:
+        cfg.lab.leverage = float(g("leverage"))
+    if g("size") is not None:
+        cfg.lab.size_frac = float(g("size"))
+    if g("months") is not None:
+        cfg.lab.months = int(g("months"))
+    if g("objective") is not None:
+        cfg.engine.objective = str(g("objective"))
     apply_overrides(cfg, g("set"))
     return cfg.validate()
