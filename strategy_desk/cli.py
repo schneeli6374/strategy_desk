@@ -161,6 +161,11 @@ def _root_parent() -> argparse.ArgumentParser:
         "--root", default=None, metavar="ORDNER",
         help="Projektordner fuer data/ state/ results/ logs/ (Standard: Ordner des Pakets)",
     )
+    p.add_argument(
+        "--set", dest="set", action="append", default=None, metavar="FELD=WERT",
+        help="beliebige Config-Einstellung ueberschreiben, mehrfach moeglich, "
+             "z. B. --set data.cache_hours=6 --set net.retries=2",
+    )
     return p
 
 
@@ -381,11 +386,19 @@ def cmd_registry(args: argparse.Namespace, cfg: Config) -> int:
             _print_registry(reg, cfg)
         if args.check:
             sym = args.check
-            hl = registry.exists(sym, "hyperliquid", cfg, reg=reg)
-            bn = registry.exists(sym, "binance", cfg, reg=reg)
+            from .symbols import normalize_user_symbol
+
+            both = registry.exists(sym, "hyperliquid", cfg, reg=reg)
+            entry = registry.lookup(sym, cfg, reg=reg)
+            norm = normalize_user_symbol(sym)
+            hl_only = {str(x).lower() for x in reg.get("hl_only", [])}
+            on_hl = both or norm.lower() in hl_only
             yn = lambda b: "ja" if b else "nein"  # noqa: E731
-            out("%s: hyperliquid=%s binance=%s" % (sym, yn(hl), yn(bn)))
-            return EXIT_OK if (hl and bn) else EXIT_ERROR
+            if both and entry:
+                out("%s: hyperliquid=ja (%s) binance=ja (%s) -> testbar" % (sym, entry["hl"], entry["binance"]))
+            else:
+                out("%s: hyperliquid=%s binance=nein -> nicht testbar (nicht auf beiden Boersen)" % (sym, yn(on_hl)))
+            return EXIT_OK if both else EXIT_ERROR
         return EXIT_OK
 
     out("Registry wird neu aufgebaut (Hyperliquid meta + Binance exchangeInfo) ...")

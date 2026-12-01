@@ -19,7 +19,7 @@ import pandas as pd
 
 from . import config as _config
 from .config import Config, tf_ms
-from .net import DataError, HttpError, request_json
+from .net import DataError, HttpError, default_session, request_json
 from .symbols import default_binance_spot_symbol, default_binance_symbol, normalize_user_symbol
 
 __all__ = [
@@ -207,12 +207,21 @@ def clean(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def drop_unfinished(df: pd.DataFrame, tf: str, now_ms: Optional[int] = None) -> pd.DataFrame:
-    """Entfernt Kerzen, die zu now_ms noch nicht geschlossen sind (open + tf_ms > now_ms)."""
+UNFINISHED_MARGIN_MS = 60_000  # Sicherheitsmarge gegen vorgehende lokale Uhr / spaete Boersen-Updates
+
+
+def drop_unfinished(
+    df: pd.DataFrame, tf: str, now_ms: Optional[int] = None, margin_ms: int = UNFINISHED_MARGIN_MS
+) -> pd.DataFrame:
+    """Entfernt Kerzen, die noch nicht sicher geschlossen sind.
+
+    Geschlossen gilt eine Kerze erst, wenn open + tf_ms + margin_ms <= now_ms
+    (Standard-Marge 60 s, damit ein Zwischenstand nie als fertige Kerze gespeichert wird).
+    """
     if df is None or len(df) == 0:
         return df if df is not None else _empty_df()
     now = _now_ms() if now_ms is None else int(now_ms)
-    closed = _index_ms(df) + tf_ms(tf) <= now
+    closed = _index_ms(df) + tf_ms(tf) + int(margin_ms) <= now
     if closed.all():
         return df
     return df[closed]
@@ -428,7 +437,7 @@ def _parse_time_column(col: pd.Series, path: Path) -> np.ndarray:
     try:
         try:
             ts = pd.to_datetime(text, utc=True, format="mixed")
-        except TypeError:  # aeltere pandas-Versionen ohne format="mixed"
+        except (TypeError, ValueError):  # pandas < 2.0 kennt format="mixed" nicht
             ts = pd.to_datetime(text, utc=True)
     except (ValueError, TypeError) as exc:
         raise DataError("CSV %s: Spalte t nicht lesbar (ms-/s-Epoch oder ISO-Datum erwartet): %s" % (path, exc))
@@ -447,7 +456,7 @@ def load_csv(path) -> pd.DataFrame:
     if not p.is_file():
         raise DataError("CSV-Datei nicht gefunden: %s" % p)
     try:
-        raw = pd.read_csv(p, encoding="utf-8-sig")
+        raw = pd.read_csv(p, encoding="utf-8-sig", float_precision="round_trip")
     except Exception as exc:  # leer, kaputt, falsche Kodierung
         raise DataError("CSV-Datei %s nicht lesbar: %s" % (p, exc))
     rename = {}
@@ -477,9 +486,21 @@ def _write_csv(df: pd.DataFrame, path: Path) -> None:
     out = df[COLUMNS].copy()
     out.insert(0, "t", _index_ms(df))
     tmp = path.with_name(path.name + ".tmp")
-    with open(tmp, "w", encoding="utf-8", newline="") as fh:
-        out.to_csv(fh, index=False)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            out.to_csv(fh, index=False)
+        os.replace(tmp, path)
+    except OSError as exc:  # z. B. Datei unter Windows in Excel geoeffnet
+        raise DataError(
+            "Cache-Datei %s nicht schreibbar (%s: %s) - ist sie in einem anderen Programm geoeffnet?"
+            % (path, type(exc).__name__, exc)
+        ) from exc
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -668,7 +689,7 @@ def load_bars(
         if cfg.data.csv_path is None:
             raise DataError("Quelle csv ohne Datei: --csv PFAD angeben")
         path = Path(cfg.data.csv_path)
-        df = drop_unfinished(load_csv(path), tf, now)
+        df = drop_unfinished(load_csv(path), tf, now, margin_ms=int(cfg.data.unfinished_margin_s * 1000))
         if len(df) == 0:
             raise DataError("Keine Daten fuer %s aus Datei %s" % (where, path))
         return Bars(df, sym, tf, source, {"cache": "file", "path": path, "notice": None})
@@ -676,6 +697,7 @@ def load_bars(
     if source not in ("binance_perp", "binance_spot", "hyperliquid"):
         raise DataError("unbekannte Quelle '%s' fuer %s" % (source, sym))
 
+    session = session or default_session()  # eine Session je load_bars (Connection-Reuse)
     fetch, desc = _make_fetcher(source, sym, cfg, session, sleep)
     where_url = "%s [%s]" % (where, desc)
     path = cache_path(cfg, source, sym, tf)
@@ -697,11 +719,26 @@ def load_bars(
                 df = cached
             else:
                 status = "incremental"
+                # ab der LETZTEN Cache-Kerze nachladen: sie wird neu geholt und per
+                # clean(keep="last") ueberschrieben (falls sie doch ein Zwischenstand war)
                 last_open = int(_index_ms(cached).max())
-                new = fetch(last_open + tf_ms(tf), now)
+                new = fetch(last_open, now)
                 if new.attrs.get("notice"):
                     notices.append(new.attrs["notice"])
-                df = pd.concat([cached, new]) if len(new) else cached
+                if len(new) and int(_index_ms(new).min()) > last_open + tf_ms(tf):
+                    # Luecke zwischen Cache und neuen Daten (z. B. Hyperliquid haelt nur
+                    # ~5000 Kerzen vor) -> nie mit Luecke speichern, komplett neu laden
+                    notices.append(
+                        "Luecke zwischen Cache (letzte Kerze %s) und neuen Daten - Cache verworfen, voll neu geladen."
+                        % pd.Timestamp(last_open, unit="ms", tz="UTC").strftime("%Y-%m-%d %H:%M")
+                    )
+                    status = "full"
+                    new = fetch(_to_ms(cfg.data.history_start), now)
+                    if new.attrs.get("notice"):
+                        notices.append(new.attrs["notice"])
+                    df = new
+                else:
+                    df = pd.concat([cached, new]) if len(new) else cached
         else:
             new = fetch(_to_ms(cfg.data.history_start), now)
             if new.attrs.get("notice"):
@@ -710,7 +747,7 @@ def load_bars(
     except DataError as exc:
         raise DataError("%s: %s" % (where, exc)) from exc
 
-    df = drop_unfinished(clean(df), tf, now)
+    df = drop_unfinished(clean(df), tf, now, margin_ms=int(cfg.data.unfinished_margin_s * 1000))
     if len(df) == 0:
         raise DataError("Keine Daten fuer %s - leere Antwort, nichts gespeichert" % where_url)
     if status != "hit":

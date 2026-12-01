@@ -250,6 +250,15 @@ def _fake_registry_module(stored=None):
         names = {e["hl"].upper() for e in reg["entries"]} | {e["binance"].replace("USDT", "") for e in reg["entries"]}
         return s in names
 
+    def lookup(symbol, cfg, reg=None):
+        reg = reg if reg is not None else stored
+        s = symbol.upper().replace("USDT", "")
+        for e in (reg or {}).get("entries", []):
+            if s in (e["hl"].upper(), e["binance"].replace("USDT", "")):
+                return e
+        return None
+
+    mod.lookup = lookup
     mod.refresh_registry = refresh_registry
     mod.load_registry = load_registry
     mod.exists = exists
@@ -290,9 +299,31 @@ def test_registry_show_missing(monkeypatch, tmp_path, capsys):
 def test_registry_check(monkeypatch, tmp_path, capsys):
     _install_fake(monkeypatch, "registry", _fake_registry_module(stored=REG))
     assert cli.main(["registry", "--check", "kPEPE", "--root", str(tmp_path)]) == 0
-    assert "kPEPE: hyperliquid=ja binance=ja" in capsys.readouterr().out
+    o = capsys.readouterr().out
+    assert "kPEPE: hyperliquid=ja (kPEPE) binance=ja (1000PEPEUSDT) -> testbar" in o
     assert cli.main(["registry", "--check", "NOPE", "--root", str(tmp_path)]) == 1
     assert "hyperliquid=nein" in capsys.readouterr().out
+    # nur auf Hyperliquid gelistet -> hyperliquid=ja, aber nicht testbar
+    assert cli.main(["registry", "--check", "HYPE", "--root", str(tmp_path)]) == 1
+    o = capsys.readouterr().out
+    assert "hyperliquid=ja binance=nein" in o and "nicht testbar" in o
+
+
+def test_set_override_flag(tmp_path):
+    from strategy_desk.config import config_from_args
+    args = cli.build_parser().parse_args(
+        ["fetch", "--root", str(tmp_path), "--set", "data.cache_hours=6", "--set", "net.retries=2",
+         "--set", "data.history_start=2021-01-01", "--set", "registry.overrides=kFOO:1000FOOUSDT"])
+    cfg = config_from_args(args)
+    assert cfg.data.cache_hours == 6.0 and cfg.net.retries == 2
+    assert cfg.data.history_start == "2021-01-01"
+    assert cfg.registry.overrides == {"kFOO": "1000FOOUSDT"}
+
+
+def test_set_override_errors(tmp_path, capsys):
+    assert cli.main(["fetch", "--root", str(tmp_path), "--set", "data.nope=1"]) == 1
+    assert "unbekanntes Feld" in capsys.readouterr().err
+    assert cli.main(["fetch", "--root", str(tmp_path), "--set", "net.retries=abc"]) == 1
 
 
 # ---------------------------------------------------------------- ASCII-Helfer

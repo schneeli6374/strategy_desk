@@ -96,6 +96,7 @@ def make_cfg(tmp_path, source="binance_perp", tf="4h"):
     cfg.data.source = source
     cfg.data.tf = tf
     cfg.data.history_start = pd.Timestamp(T0, unit="ms", tz="UTC").isoformat()
+    cfg.data.unfinished_margin_s = 0.0  # Fakes arbeiten mit exakten Kerzengrenzen
     return cfg
 
 
@@ -140,11 +141,15 @@ def test_clean_empty():
 
 def test_drop_unfinished_boundary():
     df = _df([T0, T0 + STEP, T0 + 2 * STEP], [1, 2, 3])
-    # letzte Kerze schliesst genau bei now -> bleibt
-    assert len(data.drop_unfinished(df, "4h", T0 + 3 * STEP)) == 3
-    # eine ms frueher -> letzte Kerze unfertig -> weg
-    assert len(data.drop_unfinished(df, "4h", T0 + 3 * STEP - 1)) == 2
-    assert len(data.drop_unfinished(df, "4h", T0 + 2 * STEP + 5)) == 2
+    M = data.UNFINISHED_MARGIN_MS
+    # letzte Kerze geschlossen + Sicherheitsmarge vorbei -> bleibt
+    assert len(data.drop_unfinished(df, "4h", T0 + 3 * STEP + M)) == 3
+    # genau bei Kerzenschluss (innerhalb der Marge) -> noch unsicher -> weg
+    assert len(data.drop_unfinished(df, "4h", T0 + 3 * STEP)) == 2
+    assert len(data.drop_unfinished(df, "4h", T0 + 3 * STEP + M - 1)) == 2
+    assert len(data.drop_unfinished(df, "4h", T0 + 2 * STEP + M + 5)) == 2
+    # ohne Marge: exakte Grenze
+    assert len(data.drop_unfinished(df, "4h", T0 + 3 * STEP, margin_ms=0)) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -213,7 +218,8 @@ def test_cache_validity_12h_and_incremental(tmp_path, fake_registry):
     b = data.load_bars("BTC", cfg, session=sess, now_ms=later)
     assert b.meta["cache"] == "incremental"
     assert len(sess.calls) == 1
-    assert sess.calls[0][2]["startTime"] == T0 + 1000 * STEP  # ab Kerze nach der letzten im Cache
+    # ab der letzten Kerze im Cache (wird neu geholt und ueberschrieben)
+    assert sess.calls[0][2]["startTime"] == T0 + 999 * STEP
     assert len(b) == 1003
     assert not b.df.index.duplicated().any() and b.df.index.is_monotonic_increasing
     assert (time.time() - path.stat().st_mtime) < 60  # Cache neu geschrieben
@@ -622,3 +628,69 @@ def test_spot_uses_spot_symbol_not_1000():
     assert symbols.default_binance_spot_symbol("kPEPE") == "PEPEUSDT"
     assert symbols.default_binance_spot_symbol("1000PEPEUSDT") == "PEPEUSDT"
     assert symbols.default_binance_spot_symbol("btc") == "BTCUSDT"
+
+
+def test_incremental_overwrites_intermediate_last_candle(tmp_path, fake_registry):
+    """Wurde die letzte Kerze als Zwischenstand gespeichert, korrigiert der naechste Lauf sie."""
+    cfg = make_cfg(tmp_path)
+    now = T0 + 100 * STEP + 10
+    data.load_bars("BTC", cfg, session=FakeSession(get=BinanceServer(now)), now_ms=now)
+    path = data.cache_path(cfg, "binance_perp", "BTC", "4h")
+    raw = pd.read_csv(path, encoding="utf-8")
+    good_close = float(raw["close"].iloc[-1])
+    raw.loc[raw.index[-1], "close"] = good_close * 0.5  # simulierter Zwischenstand
+    raw.to_csv(path, index=False)
+    set_age(path, 13)
+    b = data.load_bars("BTC", cfg, session=FakeSession(get=BinanceServer(now + STEP)), now_ms=now + STEP)
+    assert b.meta["cache"] == "incremental"
+    assert b.df["close"].iloc[99] == pytest.approx(good_close)
+    assert not b.df.index.duplicated().any()
+
+
+def test_incremental_gap_triggers_full_reload(tmp_path, fake_registry):
+    """Luecke zwischen Cache und neuen Daten -> nie mit Luecke speichern, voll neu laden."""
+    cfg = make_cfg(tmp_path)
+    now = T0 + 50 * STEP + 10
+    data.load_bars("BTC", cfg, session=FakeSession(get=BinanceServer(now)), now_ms=now)
+    path = data.cache_path(cfg, "binance_perp", "BTC", "4h")
+    set_age(path, 13)
+    later = T0 + 200 * STEP + 10
+
+    class GapServer:
+        def __init__(self):
+            self.full = BinanceServer(later)
+            self.n = 0
+
+        def __call__(self, url, params):
+            self.n += 1
+            if self.n == 1:  # erste (inkrementelle) Antwort beginnt erst bei Bar 120 -> Luecke
+                p = dict(params)
+                p["startTime"] = max(int(p["startTime"]), T0 + 120 * STEP)
+                return self.full(url, p)
+            return self.full(url, params)
+
+    b = data.load_bars("BTC", cfg, session=FakeSession(get=GapServer()), now_ms=later)
+    assert b.meta["cache"] == "full"
+    assert "Luecke" in (b.meta["notice"] or "")
+    steps = np.diff(data._index_ms(b.df))
+    assert (steps == STEP).all() and len(b) == 200
+
+
+def test_write_error_becomes_data_error(tmp_path):
+    cfg = make_cfg(tmp_path, source="synthetic")
+    cfg.data.synthetic_bars = 50
+    target = data.cache_path(cfg, "synthetic", "BTC", "4h")
+    target.mkdir(parents=True)  # Ziel ist ein Ordner -> nicht schreibbar
+    with pytest.raises(data.DataError) as ei:
+        data.load_bars("BTC", cfg)
+    assert "nicht schreibbar" in str(ei.value)
+    assert not target.with_name(target.name + ".tmp").exists()
+
+
+def test_csv_roundtrip_bit_exact(tmp_path):
+    df = data.make_synthetic("4h", 3000, seed=11, edge=0.5)
+    path = tmp_path / "x.csv"
+    data._write_csv(df, path)
+    back = data.load_csv(path)
+    for col in ("open", "high", "low", "close"):
+        assert np.array_equal(back[col].to_numpy(), df[col].to_numpy())

@@ -86,6 +86,7 @@ class DataConfig:
     tf: str = DEFAULT_TF
     symbols: List[str] = field(default_factory=lambda: ["BTC"])
     cache_hours: float = 12.0      # SPEC §2: Cache 12 h gueltig
+    unfinished_margin_s: float = 60.0  # Kerze gilt erst open+tf+Marge als fertig
     refresh: bool = False          # --refresh erzwingt Neuladen
     history_start: str = "2019-01-01"  # fruehester Abrufzeitpunkt (UTC)
     csv_path: Optional[Path] = None    # Quelle csv: Datei mit Spalten t,o,h,l,c
@@ -127,6 +128,62 @@ class Config:
         return self
 
 
+def _coerce(old, raw: str, key: str):
+    """Wandelt den Text aus --set in den Typ des bisherigen Werts um."""
+    if isinstance(old, bool):
+        low = raw.strip().lower()
+        if low in ("1", "true", "ja", "yes", "on"):
+            return True
+        if low in ("0", "false", "nein", "no", "off"):
+            return False
+        raise ValueError("--set %s: Wahrheitswert erwartet (true/false), nicht '%s'" % (key, raw))
+    if isinstance(old, int):
+        return int(raw)
+    if isinstance(old, float):
+        return float(raw)
+    if isinstance(old, Path):
+        return Path(raw)
+    if isinstance(old, list):
+        return [x.strip() for x in raw.split(",") if x.strip()]
+    if isinstance(old, dict):
+        out = {}
+        for part in raw.split(","):
+            if part.strip():
+                if ":" not in part:
+                    raise ValueError("--set %s: Format NAME:WERT,NAME:WERT erwartet" % key)
+                k, v = part.split(":", 1)
+                out[k.strip()] = v.strip()
+        return out
+    if old is None and key.endswith("synthetic_edge"):
+        return float(raw)
+    if old is None and key.endswith("csv_path"):
+        return Path(raw)
+    return raw
+
+
+def apply_overrides(cfg: "Config", items) -> "Config":
+    """--set FELD=WERT (z. B. data.cache_hours=6, net.retries=2, workers=3)."""
+    for item in items or []:
+        if "=" not in item:
+            raise ValueError("--set erwartet FELD=WERT, nicht '%s'" % item)
+        key, raw = item.split("=", 1)
+        key = key.strip()
+        parts = key.split(".")
+        obj = cfg
+        for name in parts[:-1]:
+            if not hasattr(obj, name) or not hasattr(getattr(obj, name), "__dataclass_fields__"):
+                raise ValueError("--set: unbekannter Bereich '%s' in '%s'" % (name, key))
+            obj = getattr(obj, name)
+        last = parts[-1]
+        if last not in getattr(obj, "__dataclass_fields__", {}):
+            raise ValueError("--set: unbekanntes Feld '%s'" % key)
+        try:
+            setattr(obj, last, _coerce(getattr(obj, last), raw, key))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("--set %s: ungueltiger Wert '%s' (%s)" % (key, raw, exc))
+    return cfg
+
+
 def config_from_args(args) -> Config:
     """Baut eine Config und ueberschreibt Felder mit gesetzten CLI-Flags (None = nicht gesetzt)."""
     cfg = Config()
@@ -154,4 +211,5 @@ def config_from_args(args) -> Config:
     for name in ("workers", "train_days", "perm2", "perm4"):
         if g(name) is not None:
             setattr(cfg, name, int(g(name)))
+    apply_overrides(cfg, g("set"))
     return cfg.validate()
