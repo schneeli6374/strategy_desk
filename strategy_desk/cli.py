@@ -1,7 +1,8 @@
 """Kommandozeile: python -m strategy_desk <befehl> (SPEC §10).
 
-Phase 1 setzt `registry` und `fetch` um; die uebrigen Befehle sind mit ihren
-Flags schon angelegt und melden, in welcher Phase sie kommen (Exit-Code 2).
+Phase 1 setzt `registry` und `fetch` um, Phase 2 den Lab-`backtest`; die
+uebrigen Befehle sind mit ihren Flags schon angelegt und melden, in welcher
+Phase sie kommen (Exit-Code 2).
 
 Regeln (SPEC §0): Konsolenausgabe nur ASCII, Fehler als einzeilige Meldung
 ohne Traceback (Exit-Code 1). data.py und registry.py werden erst innerhalb der
@@ -36,8 +37,11 @@ COMMANDS: Dict[str, tuple] = {
         ],
     ),
     "backtest": (
-        "Lab-Backtest einer Strategie (Phase 2)",
-        ["backtest --symbols BTC --tf 4h --strategy hold --capital 1000 --leverage 2"],
+        "Lab-Backtest einer Strategie (Equity mit Fees, Slippage, Funding)",
+        [
+            "backtest --symbols BTC --tf 4h --strategy hold --capital 1000 --leverage 2",
+            "backtest --source synthetic --synthetic 0.5 --strategy hold",
+        ],
     ),
     "research": (
         "Idee durch die 4 Gates schicken (Phase 4a/4b)",
@@ -79,7 +83,6 @@ COMMANDS: Dict[str, tuple] = {
 
 # Platzhalter-Befehle -> Phase, in der sie umgesetzt werden
 PLACEHOLDERS: Dict[str, str] = {
-    "backtest": "2",
     "research": "4a (Gate 1+2) und 4b (Gate 3+4)",
     "nightly": "6",
     "paper-tick": "7a",
@@ -243,16 +246,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("backtest", [root_p, data_p])
     g = p.add_argument_group("Backtest")
     g.add_argument("--strategy", default=None, metavar="NAME",
-                   help="Strategie/Template, z. B. hold oder ema_cross")
+                   help="Strategie (Standard: hold = immer long; Templates wie ema_cross "
+                        "folgen in Phase 3)")
     g.add_argument("--params", nargs="*", default=None, metavar="K=V",
-                   help="Parameter der Strategie, z. B. fast=20 mult=2.5")
+                   help="Parameter der Strategie, z. B. fast=20 mult=2.5 (hold ignoriert sie)")
     g.add_argument("--capital", type=float, default=None, help="Startkapital (Standard: 1000)")
     g.add_argument("--leverage", type=float, default=None, help="Hebel (Standard: 2)")
     g.add_argument("--size", type=float, default=None,
                    help="Anteil des freien Kapitals je Position (Standard: 0.95)")
     g.add_argument("--months", type=int, default=None,
                    help="Fenster: letzte N Monate (Standard: 12)")
-    p.set_defaults(func=None)
+    p.set_defaults(func=cmd_backtest)
 
     p = add("research", [root_p, data_p, research_p])
     g = p.add_argument_group("Research")
@@ -404,6 +408,35 @@ def cmd_registry(args: argparse.Namespace, cfg: Config) -> int:
     out("Registry wird neu aufgebaut (Hyperliquid meta + Binance exchangeInfo) ...")
     reg = registry.refresh_registry(cfg)
     _print_registry(reg, cfg)
+    return EXIT_OK
+
+
+def cmd_backtest(args: argparse.Namespace, cfg: Config) -> int:
+    """Lab-Backtest je Symbol (SPEC §3): Equity-Schleife mit Fees, Slippage, Funding."""
+    from . import lab
+    from .net import DataError
+
+    params = lab.parse_params(getattr(args, "params", None))  # Fehlformat -> ValueError
+    lab.get_position_fn(cfg.lab.strategy)  # unbekannte Strategie -> ValueError (vor dem Laden)
+    if params and cfg.lab.strategy in lab.PARAMLESS_STRATEGIES:
+        out("Hinweis: Strategie '%s' hat keine Parameter - --params %s wird ignoriert." % (
+            cfg.lab.strategy, lab.format_params(params)))
+    failed = 0
+    printed = False
+    for sym in cfg.data.symbols:
+        try:
+            res, bars, _info = lab.run_backtest(sym, cfg, params=params)
+        except DataError as exc:
+            failed += 1
+            err("FEHLER %s: %s" % (sym, exc))
+            continue
+        if printed:
+            out("")
+        out(lab.format_result(res, getattr(bars, "symbol", sym), cfg))
+        printed = True
+    if failed:
+        err("%d von %d Symbolen fehlgeschlagen." % (failed, len(cfg.data.symbols)))
+        return EXIT_ERROR
     return EXIT_OK
 
 

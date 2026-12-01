@@ -98,7 +98,7 @@ def test_placeholder_message_and_exit_code(name, phase, capsys):
 
 
 def test_placeholder_phases():
-    assert cli.PLACEHOLDERS["backtest"] == "2"
+    assert "backtest" not in cli.PLACEHOLDERS  # seit Phase 2 umgesetzt
     assert cli.PLACEHOLDERS["research"].startswith("4a")
     assert "4b" in cli.PLACEHOLDERS["research"]
     assert cli.PLACEHOLDERS["nightly"] == "6"
@@ -111,13 +111,75 @@ def test_placeholder_phases():
 
 def test_placeholder_flags_exist(capsys):
     assert cli.main(["promote", "--strategy", "ema_x", "--approve"]) == 2
-    assert cli.main(["backtest", "--symbols", "BTC", "--tf", "4h", "--strategy", "hold",
-                     "--capital", "1000", "--leverage", "2"]) == 2
     assert cli.main(["research", "--symbols", "BTC", "--tf", "4h", "--perm2", "1000",
                      "--perm4", "200", "--workers", "4"]) == 2
     assert cli.main(["nightly", "--symbols", "BTC", "ETH", "SOL", "--tf", "4h"]) == 2
     assert cli.main(["selftest", "--full"]) == 2
     assert "kommt in Phase" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- backtest (lab gefakt)
+
+def _fake_run_backtest(calls, fail=()):
+    def run_backtest(sym, cfg, params=None, bars=None):
+        calls.append((sym, cfg, params))
+        if sym in fail:
+            raise DataError("keine Daten fuer %s (URL https://x/y, HTTP-Status 404)" % sym)
+        return "RES-%s" % sym, types.SimpleNamespace(symbol=sym), {}
+    return run_backtest
+
+
+def test_backtest_flags_reach_config(monkeypatch, tmp_path, capsys):
+    from strategy_desk import lab
+
+    calls = []
+    monkeypatch.setattr(lab, "run_backtest", _fake_run_backtest(calls))
+    monkeypatch.setattr(lab, "format_result", lambda res, sym, cfg: "AUSGABE %s %s" % (res, sym))
+    code = cli.main(["backtest", "--symbols", "BTC", "ETH", "--tf", "1h", "--source", "binance_spot",
+                     "--strategy", "hold", "--capital", "500", "--leverage", "3", "--size", "0.5",
+                     "--months", "6", "--root", str(tmp_path)])
+    cap = capsys.readouterr()
+    assert code == 0, cap.err
+    assert [c[0] for c in calls] == ["BTC", "ETH"]
+    cfg = calls[0][1]
+    assert (cfg.lab.strategy, cfg.lab.capital, cfg.lab.leverage, cfg.lab.size_frac, cfg.lab.months) == (
+        "hold", 500.0, 3.0, 0.5, 6)
+    assert cfg.data.tf == "1h" and cfg.data.source == "binance_spot"
+    assert calls[0][2] == {}
+    assert "AUSGABE RES-BTC BTC" in cap.out and "AUSGABE RES-ETH ETH" in cap.out
+    assert "kommt in Phase" not in cap.out
+
+
+def test_backtest_params_hint_and_partial_failure(monkeypatch, tmp_path, capsys):
+    from strategy_desk import lab
+
+    calls = []
+    monkeypatch.setattr(lab, "run_backtest", _fake_run_backtest(calls, fail=("XXX",)))
+    monkeypatch.setattr(lab, "format_result", lambda res, sym, cfg: "AUSGABE %s" % sym)
+    code = cli.main(["backtest", "--symbols", "XXX", "BTC", "--params", "fast=20", "mult=2.5",
+                     "--root", str(tmp_path)])
+    cap = capsys.readouterr()
+    assert code == 1
+    assert [c[0] for c in calls] == ["XXX", "BTC"]
+    assert calls[0][2] == {"fast": 20, "mult": 2.5}
+    assert "--params fast=20 mult=2.5 wird ignoriert" in cap.out
+    assert "FEHLER XXX" in cap.err and "HTTP-Status 404" in cap.err
+    assert "AUSGABE BTC" in cap.out
+    assert "Traceback" not in cap.err
+    _ascii(cap.out + cap.err)
+
+
+def test_backtest_bad_params_and_unknown_strategy_exit_1(monkeypatch, tmp_path, capsys):
+    from strategy_desk import lab
+
+    calls = []
+    monkeypatch.setattr(lab, "run_backtest", _fake_run_backtest(calls))
+    assert cli.main(["backtest", "--params", "fast", "--root", str(tmp_path)]) == 1
+    assert "NAME=WERT" in capsys.readouterr().err
+    assert cli.main(["backtest", "--strategy", "ema_cross", "--root", str(tmp_path)]) == 1
+    e = capsys.readouterr().err
+    assert "Strategie 'ema_cross' unbekannt" in e and "Phase 3" in e
+    assert calls == []  # vor dem Laden abgebrochen
 
 
 def test_config_error_clean_exit_1(capsys):
