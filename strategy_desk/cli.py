@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import textwrap
 import unicodedata
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, TextIO
@@ -39,8 +40,10 @@ COMMANDS: Dict[str, tuple] = {
     "backtest": (
         "Lab-Backtest einer Strategie (Equity mit Fees, Slippage, Funding)",
         [
+            "backtest --symbols BTC --tf 4h --strategy ema_cross --params fast=20 mult=3",
+            "backtest --symbols ETH --tf 4h --strategy donchian --params n=55",
+            "backtest --source synthetic --synthetic 0.5 --strategy tsmom --params n=50",
             "backtest --symbols BTC --tf 4h --strategy hold --capital 1000 --leverage 2",
-            "backtest --source synthetic --synthetic 0.5 --strategy hold",
         ],
     ),
     "research": (
@@ -145,6 +148,58 @@ def _epilog(name: str) -> str:
     return "\n".join(lines)
 
 
+def _backtest_templates_text() -> str:
+    """Template-Liste fuer die backtest-Hilfe (erst beim Anzeigen gebaut: schneller Start).
+
+    Ist das Paket strategies nicht ladbar, erscheint ein Hinweis statt der Liste
+    (-h funktioniert immer).
+    """
+    lines = ["Strategien (--strategy NAME, --params K=V ...):",
+             "  hold  immer long, keine Parameter (Platzhalter)"]
+    try:
+        from . import strategies
+
+        templates = [strategies.get(n) for n in strategies.names()]
+    except Exception as exc:  # pragma: no cover - nur bei defekter Installation
+        lines.append("  (Templates nicht ladbar: %s)" % exc)
+        return "\n".join(lines)
+    width = max([len(t.name) for t in templates] + [4])
+    lines[1] = "  %-*s  immer long, keine Parameter (Platzhalter)" % (width, "hold")
+    pad = " " * (width + 4)
+    for t in templates:
+        desc = textwrap.wrap(t.description, width=max(30, 78 - len(pad)), break_on_hyphens=False) or [""]
+        lines.append("  %-*s  %s" % (width, t.name, desc[0]))
+        lines += [pad + d for d in desc[1:]]
+        for key, vals in t.axes.items():
+            lines.append("  %-*s    %s: %s (Standard %s, erlaubt %s..%s)" % (
+                width, "", key, " ".join(_fmt_num(v) for v in vals), _fmt_num(t.defaults[key]),
+                _fmt_num(vals[0]), _fmt_num(vals[-1])))
+    lines += [
+        "Fehlende Parameter = Standardwert; Werte ausserhalb des Bereichs oder unbekannte",
+        "Namen -> Fehler (Exit-Code 1). ema_cross: slow = round(fast * mult).",
+    ]
+    return "\n".join(lines)
+
+
+def _fmt_num(v: object) -> str:
+    return repr(v) if isinstance(v, float) else str(v)
+
+
+class _CliParser(argparse.ArgumentParser):
+    """ArgumentParser mit optionalem Zusatz-Epilog, der erst beim Anzeigen der Hilfe entsteht."""
+
+    def __init__(self, *args, lazy_epilog: Optional[Callable[[], str]] = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._lazy_epilog = lazy_epilog
+        self._base_epilog = self.epilog
+
+    def format_help(self) -> str:
+        if self._lazy_epilog is not None:
+            extra = self._lazy_epilog()
+            self.epilog = "%s\n\n%s" % (extra, self._base_epilog) if self._base_epilog else extra
+        return super().format_help()
+
+
 def _main_epilog() -> str:
     width = max(len(n) for n in COMMANDS)
     lines = ["Befehle mit Beispielaufruf:"]
@@ -219,17 +274,18 @@ def build_parser() -> argparse.ArgumentParser:
     from . import __version__
 
     parser.add_argument("--version", action="version", version="strategy_desk %s" % __version__)
-    sub = parser.add_subparsers(dest="command", metavar="<befehl>", title="Befehle")
+    sub = parser.add_subparsers(dest="command", metavar="<befehl>", title="Befehle",
+                                parser_class=_CliParser)
 
     root_p = _root_parent()
     data_p = _data_parent()
     research_p = _research_parent()
 
-    def add(name: str, parents: List[argparse.ArgumentParser]) -> argparse.ArgumentParser:
+    def add(name: str, parents: List[argparse.ArgumentParser], **extra) -> argparse.ArgumentParser:
         desc = COMMANDS[name][0]
         return sub.add_parser(
             name, help=desc, description=desc, epilog=_epilog(name),
-            formatter_class=fmt, parents=parents,
+            formatter_class=fmt, parents=parents, **extra,
         )
 
     p = add("registry", [root_p])
@@ -243,13 +299,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("fetch", [root_p, data_p])
     p.set_defaults(func=cmd_fetch)
 
-    p = add("backtest", [root_p, data_p])
+    p = add("backtest", [root_p, data_p], lazy_epilog=_backtest_templates_text)
     g = p.add_argument_group("Backtest")
     g.add_argument("--strategy", default=None, metavar="NAME",
-                   help="Strategie (Standard: hold = immer long; Templates wie ema_cross "
-                        "folgen in Phase 3)")
+                   help="Strategie: hold (Standard, immer long) oder ein Template "
+                        "(Liste mit Parametern unten)")
     g.add_argument("--params", nargs="*", default=None, metavar="K=V",
-                   help="Parameter der Strategie, z. B. fast=20 mult=2.5 (hold ignoriert sie)")
+                   help="Parameter des Templates, z. B. fast=20 mult=2.5; fehlende = Standardwert "
+                        "(hold ignoriert sie)")
     g.add_argument("--capital", type=float, default=None, help="Startkapital (Standard: 1000)")
     g.add_argument("--leverage", type=float, default=None, help="Hebel (Standard: 2)")
     g.add_argument("--size", type=float, default=None,
@@ -417,7 +474,8 @@ def cmd_backtest(args: argparse.Namespace, cfg: Config) -> int:
     from .net import DataError
 
     params = lab.parse_params(getattr(args, "params", None))  # Fehlformat -> ValueError
-    lab.get_position_fn(cfg.lab.strategy)  # unbekannte Strategie -> ValueError (vor dem Laden)
+    # unbekannte Strategie / ungueltige Template-Params -> ValueError (vor dem Laden)
+    lab.resolve_strategy(cfg.lab.strategy, params)
     if params and cfg.lab.strategy in lab.PARAMLESS_STRATEGIES:
         out("Hinweis: Strategie '%s' hat keine Parameter - --params %s wird ignoriert." % (
             cfg.lab.strategy, lab.format_params(params)))

@@ -61,12 +61,59 @@ def test_hold_positions_and_lookup():
     assert lab.PLACEHOLDER_STRATEGIES == {"hold": lab.hold_positions}
 
 
-def test_unknown_strategy_mentions_phase3():
+def test_unknown_strategy_lists_all_names():
     with pytest.raises(ValueError) as exc:
-        lab.get_position_fn("ema_cross")
+        lab.get_position_fn("nope")
     msg = str(exc.value)
-    assert msg == ("Strategie 'ema_cross' unbekannt. Bis Phase 3 gibt es nur 'hold'; "
-                   "Templates (ema_cross, ...) kommen in Phase 3.")
+    assert msg == ("Strategie 'nope' unbekannt. Verfuegbar: hold, ema_cross, donchian, "
+                   "rsi_revert, zscore_revert, tsmom")
+    assert "Phase 3" not in msg
+    assert lab.strategy_names() == ["hold", "ema_cross", "donchian", "rsi_revert", "zscore_revert", "tsmom"]
+
+
+def test_get_position_fn_templates():
+    from strategy_desk import strategies
+
+    bars = make_bars(np.linspace(100.0, 130.0, 80))
+    for name in strategies.names():
+        fn = lab.get_position_fn(name)
+        pos = fn(bars, {})
+        assert pos.tolist() == strategies.get(name).position_fn(bars, {}).tolist()
+        assert pos.dtype == np.float64 and len(pos) == 80
+
+
+def test_resolve_strategy_params():
+    from strategy_desk import strategies
+
+    fn, used, ignored = lab.resolve_strategy("hold", {"fast": 20})
+    assert fn is lab.hold_positions and used == {} and ignored == {"fast": 20}
+    fn, used, ignored = lab.resolve_strategy("ema_cross", {"mult": 3})
+    assert used == {"fast": 20, "mult": 3.0} and ignored == {}
+    assert list(used) == ["fast", "mult"] and type(used["mult"]) is float
+    assert lab.resolve_strategy("donchian", None)[1] == strategies.get("donchian").defaults
+    for bad in ({"slow": 50}, {"fast": 4}, {"fast": 51}, {"fast": 20.5}, {"mult": "x"}, {"mult": True}):
+        with pytest.raises(ValueError):
+            lab.resolve_strategy("ema_cross", bad)
+    with pytest.raises(ValueError, match="Verfuegbar: hold, ema_cross"):
+        lab.resolve_strategy("nope", {})
+
+
+def test_run_backtest_template_full_params_and_validation(tmp_path):
+    cfg = Config()
+    cfg.paths.root = tmp_path
+    cfg.lab = LabConfig(strategy="ema_cross", capital=1000.0, leverage=1.0, size_frac=1.0, months=12)
+    cfg.engine = NOCOST
+    close = 100.0 * np.exp(np.cumsum(np.sin(np.arange(200) / 9.0) * 0.01))
+    bars = make_bars(close)
+    res, b, info = lab.run_backtest("TEST", cfg, params={"fast": 5}, bars=bars)
+    assert b is bars
+    assert res.params == {"fast": 5, "mult": 2.5} and info["params"] == {"fast": 5, "mult": 2.5}
+    assert info["ignored_params"] == {}
+    text = lab.format_result(res, "TEST", cfg)
+    assert "Params               fast=5 mult=2.5" in text and "Strategie            ema_cross" in text
+    # ungueltige Params: ValueError vor dem Laden (bars=None wuerde sonst laden)
+    with pytest.raises(ValueError, match="ausserhalb"):
+        lab.run_backtest("TEST", cfg, params={"fast": 1000})
 
 
 def test_parse_params_types():
@@ -563,10 +610,13 @@ def test_cli_backtest_options(tmp_path, capsys):
 
 
 def test_cli_unknown_strategy_exit_1(tmp_path, capsys):
-    assert cli.main(["backtest", "--source", "synthetic", "--strategy", "ema_cross",
+    assert cli.main(["backtest", "--source", "synthetic", "--strategy", "nope",
                      "--root", str(tmp_path)]) == 1
     cap = capsys.readouterr()
-    assert "Phase 3" in cap.err and "ema_cross" in cap.err
+    assert "Strategie 'nope' unbekannt" in cap.err
+    for name in ("hold", "ema_cross", "donchian", "rsi_revert", "zscore_revert", "tsmom"):
+        assert name in cap.err
+    assert "Phase 3" not in cap.err
     assert "Traceback" not in cap.err
     _ascii(cap.out + cap.err)
 

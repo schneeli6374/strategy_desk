@@ -132,7 +132,7 @@ class EngineConfig:
 @dataclass
 class LabConfig:
     """SPEC §3 Lab-Backtest (Befehl backtest)."""
-    strategy: str = "hold"         # bis Phase 3 nur der Platzhalter hold (immer long)
+    strategy: str = "hold"         # hold (Platzhalter, immer long) oder ein Template aus strategies/
     capital: float = 1000.0
     leverage: float = 2.0
     size_frac: float = 0.95        # Positionsgroesse = Anteil des freien Kapitals (vor Hebel)

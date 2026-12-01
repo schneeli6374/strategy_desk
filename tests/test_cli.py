@@ -176,10 +176,47 @@ def test_backtest_bad_params_and_unknown_strategy_exit_1(monkeypatch, tmp_path, 
     monkeypatch.setattr(lab, "run_backtest", _fake_run_backtest(calls))
     assert cli.main(["backtest", "--params", "fast", "--root", str(tmp_path)]) == 1
     assert "NAME=WERT" in capsys.readouterr().err
-    assert cli.main(["backtest", "--strategy", "ema_cross", "--root", str(tmp_path)]) == 1
+    assert cli.main(["backtest", "--strategy", "nope", "--root", str(tmp_path)]) == 1
     e = capsys.readouterr().err
-    assert "Strategie 'ema_cross' unbekannt" in e and "Phase 3" in e
+    assert "Strategie 'nope' unbekannt" in e and "Phase 3" not in e
+    assert "Verfuegbar: hold, ema_cross, donchian, rsi_revert, zscore_revert, tsmom" in e
+    # ungueltige Template-Params: Exit 1, ebenfalls vor dem Laden
+    assert cli.main(["backtest", "--strategy", "ema_cross", "--params", "fast=1000",
+                     "--root", str(tmp_path)]) == 1
+    assert "ausserhalb" in capsys.readouterr().err
+    assert cli.main(["backtest", "--strategy", "donchian", "--params", "k=3",
+                     "--root", str(tmp_path)]) == 1
+    assert "unbekannter Parameter" in capsys.readouterr().err
     assert calls == []  # vor dem Laden abgebrochen
+
+
+def test_backtest_template_params_passed_through(monkeypatch, tmp_path, capsys):
+    from strategy_desk import lab
+
+    calls = []
+    monkeypatch.setattr(lab, "run_backtest", _fake_run_backtest(calls))
+    monkeypatch.setattr(lab, "format_result", lambda res, sym, cfg: "AUSGABE %s" % sym)
+    assert cli.main(["backtest", "--strategy", "ema_cross", "--params", "fast=20", "mult=3",
+                     "--root", str(tmp_path)]) == 0
+    cap = capsys.readouterr()
+    assert calls[0][1].lab.strategy == "ema_cross" and calls[0][2] == {"fast": 20, "mult": 3}
+    assert "ignoriert" not in cap.out
+
+
+def test_backtest_help_lists_templates(capsys):
+    assert cli.main(["backtest", "-h"]) == 0
+    text = capsys.readouterr().out
+    text.encode("ascii")
+    for name in ("hold", "ema_cross", "donchian", "rsi_revert", "zscore_revert", "tsmom"):
+        assert "\n  %s " % name in text, name
+    assert "fast: 5 8 10 13 15 20 25 30 40 50 (Standard 20" in text
+    assert "mult: 1.5 2.0 2.5 3.0 4.0 5.0 (Standard 2.5" in text
+    assert "n: 10 15 20 30 40 55 70 90 120 150 (Standard 55" in text
+    for ex in ("backtest --symbols BTC --tf 4h --strategy ema_cross --params fast=20 mult=3",
+               "backtest --symbols ETH --tf 4h --strategy donchian --params n=55",
+               "backtest --source synthetic --synthetic 0.5 --strategy tsmom --params n=50"):
+        assert "python -m strategy_desk " + ex in text
+    assert "Phase 3" not in text
 
 
 def test_config_error_clean_exit_1(capsys):

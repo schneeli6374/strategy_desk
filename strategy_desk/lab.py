@@ -13,7 +13,10 @@ Abgrenzung zu den Research-Kennzahlen:
 Beide nutzen dieselben Kosten-Parameter (EngineConfig) und dieselbe Konvention
 "Position pos[t] wird am Close von Bar t entschieden und ausgefuehrt".
 
-Strategien: bis Phase 3 gibt es nur den Platzhalter `hold` (immer long).
+Strategien: der Platzhalter `hold` (immer long, ohne Parameter) und die
+Templates aus strategy_desk.strategies (ema_cross, donchian, rsi_revert,
+zscore_revert, tsmom). Template-Parameter werden ueber Template.check_params
+geprueft und mit den Standardwerten vervollstaendigt (resolve_strategy).
 Die Positionsreihe wird immer auf der VOLLEN Serie berechnet (Warm-up der
 Indikatoren), gehandelt wird nur im Fenster der letzten N Monate.
 """
@@ -36,6 +39,8 @@ __all__ = [
     "LabResult",
     "hold_positions",
     "get_position_fn",
+    "strategy_names",
+    "resolve_strategy",
     "parse_params",
     "format_params",
     "window_info",
@@ -47,28 +52,68 @@ __all__ = [
 
 
 # ---------------------------------------------------------------------------
-# Strategie-Platzhalter (bis Phase 3)
+# Strategien: Platzhalter hold + Templates (strategy_desk.strategies)
 # ---------------------------------------------------------------------------
 def hold_positions(bars, params: Optional[Dict[str, Any]] = None) -> np.ndarray:
     """Platzhalter-Strategie `hold`: immer long (+1 an jeder Bar), ignoriert params."""
     return np.ones(len(bars), dtype=np.float64)
 
 
-# Name -> position_fn(bars, params) -> pos (np.ndarray, Werte in {-1, 0, +1})
+# Name -> position_fn(bars, params) -> pos (np.ndarray, Werte in {-1, 0, +1});
+# wird vor den Templates gesucht
 PLACEHOLDER_STRATEGIES: Dict[str, Callable[..., np.ndarray]] = {"hold": hold_positions}
 # Strategien ohne Parameter: --params wird ignoriert (mit Hinweis in der CLI)
 PARAMLESS_STRATEGIES = frozenset({"hold"})
 
 
+def strategy_names() -> List[str]:
+    """Alle waehlbaren Strategien: Platzhalter (hold) zuerst, dann die Templates."""
+    from . import strategies
+
+    return list(PLACEHOLDER_STRATEGIES) + [n for n in strategies.names() if n not in PLACEHOLDER_STRATEGIES]
+
+
+def _unknown(name: str) -> ValueError:
+    return ValueError("Strategie '%s' unbekannt. Verfuegbar: %s" % (name, ", ".join(strategy_names())))
+
+
 def get_position_fn(name: str) -> Callable[..., np.ndarray]:
-    """Positionsfunktion zum Strategienamen; unbekannt -> ValueError mit Hinweis auf Phase 3."""
+    """Positionsfunktion zum Strategienamen.
+
+    Zuerst die Platzhalter (hold), sonst strategies.get(name).position_fn (prueft
+    und vervollstaendigt die Parameter selbst). Unbekannt -> ValueError mit allen
+    verfuegbaren Namen.
+    """
     fn = PLACEHOLDER_STRATEGIES.get(name)
-    if fn is None:
-        raise ValueError(
-            "Strategie '%s' unbekannt. Bis Phase 3 gibt es nur 'hold'; "
-            "Templates (ema_cross, ...) kommen in Phase 3." % name
-        )
-    return fn
+    if fn is not None:
+        return fn
+    from . import strategies
+
+    if not isinstance(name, str) or name not in strategies.REGISTRY:
+        raise _unknown(name)
+    return strategies.get(name).position_fn
+
+
+def resolve_strategy(
+    name: str, params: Optional[Dict[str, Any]] = None
+) -> Tuple[Callable[..., np.ndarray], Dict[str, Any], Dict[str, Any]]:
+    """(position_fn, benutzte Params, ignorierte Params) zum Strategienamen.
+
+    Platzhalter ohne Parameter (hold): alle Params werden ignoriert. Andere
+    Platzhalter bekommen die Params unveraendert. Templates: Template.check_params
+    (fehlende -> Standardwerte, unbekannt/ausserhalb des Bereichs/nicht ganzzahlig
+    -> ValueError); die benutzten Params sind dann vollstaendig. Unbekannte
+    Strategie -> ValueError mit allen verfuegbaren Namen.
+    """
+    given = dict(params or {})
+    fn = get_position_fn(name)
+    if name in PLACEHOLDER_STRATEGIES:
+        if name in PARAMLESS_STRATEGIES:
+            return fn, {}, given
+        return fn, given, {}
+    from . import strategies
+
+    return fn, strategies.get(name).check_params(given), {}
 
 
 def _parse_value(raw: str) -> Any:
@@ -546,21 +591,17 @@ def run_backtest(
 ) -> Tuple[LabResult, Any, Dict[str, Any]]:
     """Kompletter Lab-Backtest fuer ein Symbol: (LabResult, Bars, info).
 
-    Ablauf: Strategie pruefen (unbekannt -> ValueError), Bars laden via
+    Ablauf: Strategie und Params pruefen (resolve_strategy: unbekannte Strategie
+    oder ungueltige Template-Params -> ValueError, vor dem Laden), Bars laden via
     data.load_bars (falls bars None; fehlende Daten -> DataError), Positionen
     auf der VOLLEN Serie berechnen, Fenster der letzten cfg.lab.months Monate
     bestimmen, lab_backtest nur ueber das Fenster. Strategien ohne Parameter
-    (hold) ignorieren params (info["ignored_params"]).
+    (hold) ignorieren params (info["ignored_params"]); bei Templates stehen in
+    res.params / info["params"] die vollstaendigen Params (inkl. Standardwerte).
     res.notes enthaelt Hinweise (Daten-Hinweis der Quelle, Fenster kuerzer).
     """
     name = cfg.lab.strategy
-    fn = get_position_fn(name)
-    given = dict(params or {})
-    if name in PARAMLESS_STRATEGIES:
-        used: Dict[str, Any] = {}
-        ignored = given
-    else:
-        used, ignored = given, {}
+    fn, used, ignored = resolve_strategy(name, params)
     if bars is None:
         from . import data
 
