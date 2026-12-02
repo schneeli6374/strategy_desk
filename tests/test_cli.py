@@ -101,7 +101,7 @@ def test_placeholder_message_and_exit_code(name, phase, capsys):
 def test_placeholder_phases():
     assert "backtest" not in cli.PLACEHOLDERS  # seit Phase 2 umgesetzt
     assert "research" not in cli.PLACEHOLDERS  # seit Phase 4a/4b umgesetzt (Gate 1 -> 4)
-    assert cli.PLACEHOLDERS["nightly"] == "6"
+    assert "nightly" not in cli.PLACEHOLDERS  # seit Phase 6 umgesetzt (tests/test_nightly.py)
     for n in ("paper-tick", "kill", "unkill"):
         assert cli.PLACEHOLDERS[n] == "7a"
     for n in ("promote", "recheck", "status"):
@@ -111,7 +111,6 @@ def test_placeholder_phases():
 
 def test_placeholder_flags_exist(capsys):
     assert cli.main(["promote", "--strategy", "ema_x", "--approve"]) == 2
-    assert cli.main(["nightly", "--symbols", "BTC", "ETH", "SOL", "--tf", "4h"]) == 2
     assert cli.main(["selftest", "--full"]) == 2
     assert "kommt in Phase" in capsys.readouterr().out
 

@@ -247,6 +247,7 @@ def run_research(
     *,
     log: Optional[Callable[[str], None]] = None,
     record_usage: bool = True,
+    templates: Optional[Sequence[Any]] = None,
 ) -> List[ResearchResult]:
     """Gate 1 -> 4 fuer alle gewaehlten Templates auf einem Symbol (Ablauf: Modul-Docstring).
 
@@ -257,11 +258,17 @@ def run_research(
     (Standard; False nur fuer Tests). Rueckgabe: ein ResearchResult je Template, in der
     Reihenfolge von resolve_templates(cfg). Unbekanntes Template -> ValueError (vor dem
     Laden); beschaedigte Zaehler-Datei -> oos_usage.OOSUsageError (vor jeder Rechnung).
+    templates: optional fertige Template-Objekte (z. B. ideas.idea_template fuer den
+    Nachtlauf); dann genau diese in dieser Reihenfolge statt resolve_templates(cfg).
     """
     from . import oos_usage, strategies
 
-    names = resolve_templates(cfg)
-    templates = [strategies.get(n) for n in names]
+    if templates is not None:
+        templates = list(templates)
+        if not templates:
+            raise ValueError("run_research: templates ist leer")
+    else:
+        templates = [strategies.get(n) for n in resolve_templates(cfg)]
     objective = cfg.engine.objective
     if bars is None:
         from . import data

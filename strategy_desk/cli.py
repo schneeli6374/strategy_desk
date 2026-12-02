@@ -1,7 +1,8 @@
 """Kommandozeile: python -m strategy_desk <befehl> (SPEC §10).
 
 Phase 1 setzt `registry` und `fetch` um, Phase 2 den Lab-`backtest`, Phase 4a/4b
-`research` (Gate 1 -> 4 mit OOS-Nutzungszaehler); die uebrigen Befehle sind mit ihren
+`research` (Gate 1 -> 4 mit OOS-Nutzungszaehler), Phase 6 `nightly` (Ablauf in
+nightly.py, Ideen aus ideas.py, Scheduler-Hilfe aus scheduler.py); die uebrigen Befehle sind mit ihren
 Flags schon angelegt und melden, in welcher Phase sie kommen (Exit-Code 2).
 
 Regeln (SPEC §0): Konsolenausgabe nur ASCII, Fehler als einzeilige Meldung
@@ -56,8 +57,13 @@ COMMANDS: Dict[str, tuple] = {
         ],
     ),
     "nightly": (
-        "Nachtlauf: Registry, Daten, Ideen, Gates, Dashboard (Phase 6)",
-        ["nightly --symbols BTC ETH SOL --tf 4h"],
+        "Nachtlauf: Registry, Daten, Ideen, Gates 1-4, Dashboard, desk.json",
+        [
+            "nightly --symbols BTC ETH SOL --tf 4h",
+            "nightly --source synthetic --synthetic 0.5 --perm2 100 --perm4 50 --ideas 3 --allow-nonspec",
+            "nightly --show-ideas",
+            "nightly --scheduler",
+        ],
     ),
     "paper-tick": (
         "Paper-Engine: neue geschlossene Bars verarbeiten (Phase 7a)",
@@ -91,7 +97,6 @@ COMMANDS: Dict[str, tuple] = {
 
 # Platzhalter-Befehle -> Phase, in der sie umgesetzt werden
 PLACEHOLDERS: Dict[str, str] = {
-    "nightly": "6",
     "paper-tick": "7a",
     "kill": "7a",
     "unkill": "7a",
@@ -184,6 +189,30 @@ COMMAND_NOTES: Dict[str, tuple] = {
         "Schneller Probelauf (kurzes Entwicklungsfenster, wenige Permutationen):",
         "  %s research --source synthetic --synthetic 0.5 --train-days 365 "
         "--set gates.wf_min_days=90 --perm2 100 --perm4 100" % PROG,
+    ),
+    "nightly": (
+        "Ablauf (SPEC 8, feste Reihenfolge, jeder Schritt mit UTC-Zeitstempel):",
+        "1. Registry auffrischen (nur binance_perp/binance_spot/hyperliquid; Abruf-Fehler ->",
+        "   gespeicherte Registry; keine Registry -> alle Symbole uebersprungen, SPEC 2),",
+        "2. Symbole pruefen (Hyperliquid x Binance), 3. Daten nachladen,",
+        "4. Ideen erzeugen (Anthropic-API mit ANTHROPIC_API_KEY, Modell DESK_MODEL; ohne Key",
+        "   oder bei API-Fehler die eingebaute Ideenliste; Ideen ohne konkreten Verlierer oder",
+        "   mit unbekanntem Template werden verworfen und geloggt),",
+        "5. je Idee x Symbol Gate 1-4 (jede Idee fuer sich, nie nach OOS-Ergebnissen",
+        "   ausgewaehlt; jede Idee zaehlt im OOS-Nutzungszaehler state/oos_usage.json),",
+        "6. results.jsonl + dashboard.html + brief.md (wie research),",
+        "7. Ueberlebende -> state/desk.json mit Stufe paper (bestehende Stufen bleiben,",
+        "   retired bleibt retired).",
+        "Nicht SPEC-konforme Laeufe (z. B. --perm2 < 1000, --perm4 < 200, --train-days != 1460)",
+        "tragen nichts in desk.json ein - ausser mit --allow-nonspec (Tests/Demo).",
+        "Fehler einer Idee oder eines Symbols stoppen den Lauf nicht; der Bericht wird immer",
+        "geschrieben. Exit-Code 0 = durchgelaufen (auch ohne Ueberlebende), 1 = Fehler",
+        "(Daten/Registry/Idee mit Urteil fehler/Schreibfehler, beschaedigte desk.json).",
+        "--show-ideas zeigt nur die aktuelle Ideenliste (inkl. verworfener) und speichert",
+        "state/ideas_latest.json - keine Gates. --scheduler zeigt die Befehle fuer Windows",
+        "(schtasks) und cron (21:00) - es wird nichts eingerichtet. Gate 4 ist langsam:",
+        "lange Laeufe vor dem Schlafen starten (run_nightly.bat / run_nightly.sh schreiben",
+        "ein Log nach logs/).",
     ),
 }
 
@@ -375,8 +404,16 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--ideas", type=int, default=None, metavar="N",
                    help="Anzahl Ideen (Standard: 10)")
     g.add_argument("--no-registry", dest="no_registry", action="store_true",
-                   help="Registry nicht neu aufbauen")
-    p.set_defaults(func=None)
+                   help="Registry nicht neu abrufen, gespeicherte benutzen")
+    g.add_argument("--allow-nonspec", dest="allow_nonspec", action="store_true",
+                   help="Ueberlebende auch bei nicht SPEC-konformen Einstellungen in desk.json "
+                        "eintragen (nur Tests/Demo; Warnungen werden im Eintrag gespeichert)")
+    g.add_argument("--show-ideas", dest="show_ideas", action="store_true",
+                   help="nur die aktuelle Ideenliste zeigen und state/ideas_latest.json speichern "
+                        "(keine Gates)")
+    g.add_argument("--scheduler", action="store_true",
+                   help="Befehle fuer Windows-Aufgabenplanung und cron anzeigen (richtet nichts ein)")
+    p.set_defaults(func=cmd_nightly)
 
     p = add("paper-tick", [root_p])
     p.set_defaults(func=None)
@@ -545,6 +582,22 @@ def cmd_backtest(args: argparse.Namespace, cfg: Config) -> int:
     return EXIT_OK
 
 
+def _perm_hints(cfg: Config) -> None:
+    """Hinweise, wenn Gate 2/4 mit den gewaehlten Permutationen nicht bestehbar sind."""
+    min_p = 1.0 / (1.0 + cfg.perm2)
+    if min_p >= cfg.gates.g2_alpha:
+        out("Hinweis: mit --perm2 %d ist Gate 2 nicht bestehbar (kleinstmoegliches p = %.4f >= alpha %g)."
+            % (cfg.perm2, min_p, cfg.gates.g2_alpha))
+    min_p4 = 1.0 / (1.0 + cfg.perm4)
+    g = cfg.gates
+    if min_p4 >= g.g4_alpha_short:
+        out("Hinweis: mit --perm4 %d ist Gate 4 nicht bestehbar (kleinstmoegliches p = %.4f >= alpha %g)."
+            % (cfg.perm4, min_p4, g.g4_alpha_short))
+    elif min_p4 >= g.g4_alpha_long:
+        out("Hinweis: mit --perm4 %d ist Gate 4 bei OOS >= %g Tagen nicht bestehbar (kleinstmoegliches "
+            "p = %.4f >= alpha %g)." % (cfg.perm4, g.g4_long_oos_days, min_p4, g.g4_alpha_long))
+
+
 def cmd_research(args: argparse.Namespace, cfg: Config) -> int:
     """Gate 1 -> 4 je Symbol x Template (SPEC §6) mit OOS-Nutzungszaehler (SPEC §13).
 
@@ -569,18 +622,7 @@ def cmd_research(args: argparse.Namespace, cfg: Config) -> int:
     started = datetime.now(timezone.utc)
     run_id = report.new_run_id(started)
     out(research.format_header(cfg, names))
-    min_p = 1.0 / (1.0 + cfg.perm2)
-    if min_p >= cfg.gates.g2_alpha:
-        out("Hinweis: mit --perm2 %d ist Gate 2 nicht bestehbar (kleinstmoegliches p = %.4f >= alpha %g)."
-            % (cfg.perm2, min_p, cfg.gates.g2_alpha))
-    min_p4 = 1.0 / (1.0 + cfg.perm4)
-    g = cfg.gates
-    if min_p4 >= g.g4_alpha_short:
-        out("Hinweis: mit --perm4 %d ist Gate 4 nicht bestehbar (kleinstmoegliches p = %.4f >= alpha %g)."
-            % (cfg.perm4, min_p4, g.g4_alpha_short))
-    elif min_p4 >= g.g4_alpha_long:
-        out("Hinweis: mit --perm4 %d ist Gate 4 bei OOS >= %g Tagen nicht bestehbar (kleinstmoegliches "
-            "p = %.4f >= alpha %g)." % (cfg.perm4, g.g4_long_oos_days, min_p4, g.g4_alpha_long))
+    _perm_hints(cfg)
     results = []
     failed = 0
     failed_symbols = []
@@ -621,6 +663,42 @@ def cmd_research(args: argparse.Namespace, cfg: Config) -> int:
     return EXIT_ERROR if (failed or n_err) else EXIT_OK
 
 
+DEFAULT_IDEAS = 10
+
+
+def cmd_nightly(args: argparse.Namespace, cfg: Config) -> int:
+    """Nachtlauf (SPEC 8): Ablauf in nightly.run_nightly; hier nur Flags und Ausgabe.
+
+    --scheduler / --show-ideas rechnen nichts (Exit 0). Sonst Exit 0, wenn der Lauf
+    durchlief (auch ohne Ueberlebende), 1 bei Fehlern (Bericht wird trotzdem geschrieben).
+    """
+    if getattr(args, "scheduler", False):
+        from .scheduler import format_scheduler_help
+
+        out(format_scheduler_help(cfg.paths.root))
+        return EXIT_OK
+    n_ideas = DEFAULT_IDEAS if getattr(args, "ideas", None) is None else int(args.ideas)
+    if n_ideas < 1:
+        raise ValueError("--ideas muss >= 1 sein, nicht %d" % n_ideas)
+    if getattr(args, "show_ideas", False):
+        from . import ideas
+
+        iset = ideas.generate_ideas(n_ideas, cfg, log=err)
+        out(ideas.format_ideas(iset))
+        path = ideas.save_ideas(cfg, iset)
+        out("")
+        out("Gespeichert: %s (nichts gerechnet)" % path)
+        return EXIT_OK
+    from . import nightly
+
+    _perm_hints(cfg)
+    res = nightly.run_nightly(cfg, n_ideas=n_ideas, use_registry=not getattr(args, "no_registry", False),
+                              log=out, allow_nonspec=bool(getattr(args, "allow_nonspec", False)))
+    out("")
+    out(nightly.format_summary(res))
+    return EXIT_ERROR if res.exit_code else EXIT_OK
+
+
 OUTPUT_FILES = ("results.jsonl", "dashboard.html", "brief.md")
 
 
@@ -649,29 +727,47 @@ def _print_paths(paths: Sequence[Path], run_id: object) -> None:
         out("  %-15s %s" % (name, path))
 
 
-def _write_outputs(cfg: Config, results: Sequence, run_meta: dict) -> bool:
+def write_outputs(cfg: Config, results: Sequence, run_meta: dict, *,
+                  extra_run: Optional[dict] = None, show_paths: bool = True) -> Optional[List[Path]]:
     """results.jsonl anhaengen, dann dashboard.html + brief.md (letzter Lauf) schreiben.
 
-    Rueckgabe False nach klarer Fehlermeldung (Schreib-/Lesefehler), sonst True.
+    Gemeinsam fuer research und nightly. extra_run: Zusatzfelder fuer die run-Zeile
+    (nightly: ideas_source, ideas_rejected, skipped_symbols ...); ohne extra_run genau
+    report.write_run. Rueckgabe [results.jsonl, dashboard.html, brief.md] oder None nach
+    klarer Fehlermeldung (Schreib-/Lesefehler).
     """
     from . import report
     from .net import DataError
 
     try:
-        jsonl = report.write_run(cfg, results, run_meta)
+        if extra_run:
+            run = report.build_run_record(cfg, results, run_meta)
+            run.update({str(k): v for k, v in extra_run.items() if k not in run})
+            rows = [report.serialize_result(r, run["run_id"]) for r in results]
+            jsonl = report.append_jsonl(report.results_dir(cfg, run["started_utc"]) / report.RESULTS_FILENAME,
+                                        rows + [run])
+        else:
+            jsonl = report.write_run(cfg, results, run_meta)
     except (OSError, ValueError, DataError) as exc:
         err("FEHLER: results.jsonl konnte nicht geschrieben werden (%s): %s"
             % (report.results_dir(cfg, run_meta["started_utc"]), exc))
-        return False
+        return None
     try:
         _shown, views = _render_views(Path(jsonl))
     except (OSError, ValueError, DataError) as exc:
         err("FEHLER: dashboard.html/brief.md konnten nicht geschrieben werden (%s): %s" % (jsonl, exc))
         err("results.jsonl ist geschrieben: %s (neu erzeugen mit: %s research --rebuild %s)"
             % (jsonl, PROG, jsonl))
-        return False
-    _print_paths([Path(jsonl)] + views, run_meta["run_id"])
-    return True
+        return None
+    paths = [Path(jsonl)] + list(views)
+    if show_paths:
+        _print_paths(paths, run_meta["run_id"])
+    return paths
+
+
+def _write_outputs(cfg: Config, results: Sequence, run_meta: dict) -> bool:
+    """research: wie write_outputs; Rueckgabe False nach klarer Fehlermeldung, sonst True."""
+    return write_outputs(cfg, results, run_meta) is not None
 
 
 def _rebuild_outputs(path: str, run_id: Optional[str]) -> int:
