@@ -157,7 +157,11 @@ def _verdict(gate_results: Sequence[Any]):
         text = "Gate 1+2 unvollstaendig (ausgefuehrt: Gate %s)" % ", ".join(str(n) for n in nums)
         return VERDICT_ERROR_PREFIX + text, text, False
     g2 = [g for g in gate_results if int(getattr(g, "gate", 0)) == 2][0]
-    reason = "Gate 1 und Gate 2 bestanden (p = %s); %s" % (_num(getattr(g2, "p_value", None), "%.4f"), PHASE_HINT)
+    from .metrics import format_p
+    p2 = getattr(g2, "p_value", None)
+    alpha2 = (getattr(g2, "metrics", None) or {}).get("alpha")
+    p_txt = format_p(p2, alpha2) if p2 is not None else "n/a"
+    reason = "Gate 1 und Gate 2 bestanden (p = %s); %s" % (p_txt, PHASE_HINT)
     return VERDICT_PASSED, reason, True
 
 
@@ -230,6 +234,11 @@ def run_research(
             dev = dev_bars(bars, split)  # je Template neu: eigener Cache, keine Abhaengigkeit
             gate_results = list(gates.run_gates_1_2(dev, tpl, cfg, progress=progress))
             verdict, reason, passed = _verdict(gate_results)
+            if passed:
+                from .config import spec_warnings
+                warn = spec_warnings(cfg)
+                if warn:
+                    reason += " | ACHTUNG nicht SPEC-konform: " + "; ".join(warn)
         except Exception as exc:  # ein kaputtes Template stoppt den Lauf nicht
             gate_results = []
             text = _exc_text(exc)
@@ -383,7 +392,9 @@ def _gate2_lines(g: Any, objective: str, alpha: Any, show_times: bool) -> List[s
     early = bool(getattr(g, "early_stopped", False))
     notes = (["untere Schranke"] if early else []) + (
         [] if alpha is None else ["bestanden bei p < %s" % _num(alpha, "%g")])
-    lines.append(_row("p-Wert", "%s%s%s" % (">= " if early else "", _num(p, "%.4f"),
+    from .metrics import format_p
+    p_txt = "n/a" if p is None else format_p(p, alpha)
+    lines.append(_row("p-Wert", "%s%s%s" % (">= " if early else "", p_txt,
                                             " (%s)" % "; ".join(notes) if notes else "")))
     lines.append(_row("Permutationen", "%s von %s gerechnet | Treffer perm >= real: %s" % (
         _int(n_done), _int(n_perm), _int(m.get("hits")))))
@@ -415,6 +426,10 @@ def format_header(cfg: Any, templates: Sequence[str], symbols: Optional[Sequence
         _row("Gate 2", "%d Permutationen, bestanden bei p < %s, Seed %d, workers %d" % (
             cfg.perm2, _num(cfg.gates.g2_alpha, "%g"), cfg.gates.seed, cfg.workers)),
     ]
+    from .config import spec_warnings
+    warn = spec_warnings(cfg)
+    if warn:
+        lines.append("ACHTUNG nicht SPEC-konform: %s - Ergebnisse nur als Demo/Test werten." % "; ".join(warn))
     return _ascii("\n".join(lines))
 
 

@@ -27,7 +27,7 @@ Konventionen (gelten fuer alle Funktionen dieses Moduls):
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 
 import numpy as np
 
@@ -425,3 +425,15 @@ def perf_stats(
         "n_trades": int(count_trades(p)),
         "n_bars": int(n),
     }
+
+
+def format_p(p: float, alpha: Optional[float] = None) -> str:
+    """p-Wert mit 4 Nachkommastellen; liegt p nah an alpha, so viele Stellen, dass die
+    Anzeige nie ueber die Grenze rundet (z. B. 10/1001 = 0.00999 statt "0.0100")."""
+    if alpha is None or float(p) == float(alpha):
+        return "%.4f" % p
+    for digits in range(4, 11):
+        sp, sa = "%.*f" % (digits, p), "%.*f" % (digits, alpha)
+        if sp != sa:
+            return sp
+    return "%.10f" % p

@@ -224,6 +224,8 @@ class Config:
             raise ValueError("gates.g2_alpha muss in (0, 1) liegen")
         if g.g1_max_pf < g.g1_min_pf or g.g1_max_sharpe < g.g1_min_sharpe:
             raise ValueError("gates: Obergrenzen muessen >= Untergrenzen sein")
+        if isinstance(g.seed, bool) or not isinstance(g.seed, int) or g.seed < 0:
+            raise ValueError("gates.seed muss eine ganze Zahl >= 0 sein, nicht %r" % (g.seed,))
         for name in ("wf_min_days", "g1_min_trades", "chunk_size"):
             if int(getattr(g, name)) < 1:
                 raise ValueError("gates.%s muss >= 1 sein" % name)
@@ -338,3 +340,18 @@ def config_from_args(args) -> Config:
         cfg.engine.objective = str(g("objective"))
     apply_overrides(cfg, g("set"))
     return cfg.validate()
+
+
+SPEC_ALPHA_G2 = 0.01
+SPEC_PERM2 = 1000
+
+
+def spec_warnings(cfg: "Config") -> List[str]:
+    """Hinweise, wenn Gate 2 lockerer als SPEC §6 eingestellt ist (§13: Permutationstest nicht aushebeln)."""
+    out: List[str] = []
+    alpha = float(cfg.gates.g2_alpha)
+    if alpha > SPEC_ALPHA_G2:
+        out.append("g2_alpha %g > %g (SPEC verlangt p < 1 %%)" % (alpha, SPEC_ALPHA_G2))
+    if int(cfg.perm2) < SPEC_PERM2:
+        out.append("nur %d Permutationen (SPEC: %d)" % (int(cfg.perm2), SPEC_PERM2))
+    return out

@@ -460,3 +460,44 @@ def test_run_gates_gate2_after_gate1_pass():
     alone = gate2(dev, "tsmom", cfg, progress=False)
     assert np.array_equal(alone.perm_values, g2.perm_values) and alone.p_value == g2.p_value
     assert g2.passed is True and g2.p_value == pytest.approx(0.05)
+
+
+# ---- Review 4a: K1 p-Anzeige rundet nie ueber die Grenze, K2 SPEC-Warnung, K3 Seed, K4 Plant mit alpha 0.01
+def test_format_p_never_rounds_across_alpha():
+    from strategy_desk.gates import format_p
+    p = 10 / 1001  # 0.00999 < 0.01 -> bestanden
+    txt = format_p(p, 0.01)
+    assert txt != "0.0100" and float(txt) < 0.01
+    assert format_p(0.0123, 0.01) == "0.0123"
+    assert format_p(12 / 1001, 0.01) == "0.0120"
+
+
+def test_spec_warnings():
+    from strategy_desk.config import Config
+    from strategy_desk.gates import spec_warnings
+    cfg = Config()
+    assert spec_warnings(cfg) == []
+    cfg.perm2 = 1
+    cfg.gates.g2_alpha = 0.6
+    w = spec_warnings(cfg)
+    assert len(w) == 2 and "0.6" in w[0] and "1 Permutationen" in w[1]
+
+
+def test_negative_seed_rejected_in_config():
+    import argparse
+    from strategy_desk.config import config_from_args
+    with pytest.raises(ValueError):
+        config_from_args(argparse.Namespace(set=["gates.seed=-1"]))
+
+
+def test_plant_passes_gate2_with_spec_alpha():
+    """SPEC-alpha 0.01: eingepflanzter Trend + tsmom besteht Gate 2 echt (n=199, min p = 0.005)."""
+    from strategy_desk import data, gates
+    from strategy_desk.config import Config
+    df = data.make_synthetic("4h", 3000, seed=3, edge=0.6)
+    dev = data.Bars(df, "PLANT", "4h", "synthetic")
+    cfg = Config()
+    cfg.perm2 = 199
+    cfg.gates.g2_alpha = 0.01
+    res = gates.gate2(dev, "tsmom", cfg, progress=False)
+    assert res.passed and res.p_value < 0.01 and not res.early_stopped

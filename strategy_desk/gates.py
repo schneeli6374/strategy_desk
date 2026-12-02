@@ -476,8 +476,12 @@ def _run_permutations(
 # ---------------------------------------------------------------------------
 # Gate 2
 # ---------------------------------------------------------------------------
-def _fmt_p(p: float) -> str:
-    return "%.4f" % p
+from .config import SPEC_ALPHA_G2, SPEC_PERM2, spec_warnings  # noqa: E402,F401  (Re-Export)
+from .metrics import format_p  # noqa: E402,F401  (Re-Export)
+
+
+def _fmt_p(p: float, alpha: Optional[float] = None) -> str:
+    return format_p(p, alpha)
 
 
 def gate2(
@@ -558,7 +562,7 @@ def gate2(
         p = (1.0 + hits) / (1.0 + n)  # untere Schranke des endgueltigen p
         passed = False
         reason = ("p >= %s nach %d von %d Permutationen - nicht mehr bestehbar (alpha %g; %d "
-                  "Permutationen >= realer Wert %.4f)" % (_fmt_p(p), done, n, alpha, hits, real))
+                  "Permutationen >= realer Wert %.4f)" % (_fmt_p(p, alpha), done, n, alpha, hits, real))
     else:
         p = metrics.p_value(real, values)
         passed = bool(p < alpha)
@@ -566,7 +570,7 @@ def gate2(
             reason = ""
         else:
             reason = ("p = %s >= alpha %g (%d von %d Permutationen >= realer Wert %.4f)"
-                      % (_fmt_p(p), alpha, hits, n, real))
+                      % (_fmt_p(p, alpha), alpha, hits, n, real))
     m = dict(base_metrics)
     m.update({
         "real": real,
