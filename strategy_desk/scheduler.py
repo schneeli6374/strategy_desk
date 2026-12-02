@@ -1,0 +1,97 @@
+"""Scheduler-Hilfe fuer den Nachtlauf (SPEC 8).
+
+Erzeugt nur TEXT: die schtasks-Befehle fuer den Windows Task Scheduler, eine
+cron-Zeile und eine Hilfeseite inkl. Hinweisen fuer a-Shell (iPad). Es wird
+hier NIE schtasks oder crontab ausgefuehrt - der Nutzer kopiert die Befehle
+selbst. Pfade mit Leerzeichen werden korrekt gequotet.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path, PurePath
+from typing import List, Tuple, Union
+
+TASK_NAME = "StrategyDesk Nightly"
+DEFAULT_TIME = "21:00"
+
+PathLike = Union[str, PurePath]
+
+
+def _parse_time(time: str) -> Tuple[int, int]:
+    """Prueft "HH:MM" (24h) und liefert (Stunde, Minute); sonst ValueError."""
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(time).strip())
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        raise ValueError(f"Uhrzeit '{time}' ungueltig - erwartet HH:MM (z. B. 21:00)")
+    return int(m.group(1)), int(m.group(2))
+
+
+def _as_path(project_dir: PathLike) -> PurePath:
+    """Strings werden zu Path; PurePath-Objekte (z. B. PureWindowsPath) bleiben."""
+    return project_dir if isinstance(project_dir, PurePath) else Path(project_dir)
+
+
+def windows_commands(project_dir: PathLike, time: str = DEFAULT_TIME) -> List[str]:
+    """schtasks-Befehle (cmd.exe): Aufgabe taeglich anlegen (/F = ueberschreiben)
+    und einmal sofort zum Testen starten. Der Pfad zur .bat steht in \\"...\\",
+    damit Leerzeichen im Pfad funktionieren."""
+    h, m = _parse_time(time)
+    bat = _as_path(project_dir) / "run_nightly.bat"
+    tr = '"\\"' + str(bat) + '\\""'
+    return [
+        f'schtasks /Create /TN "{TASK_NAME}" /TR {tr} /SC DAILY /ST {h:02d}:{m:02d} /F',
+        f'schtasks /Run /TN "{TASK_NAME}"',
+    ]
+
+
+def _sh_quote(text: str) -> str:
+    """Immer in einfache Anfuehrungszeichen setzen (POSIX-sh); ' wird zu '\\''."""
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def cron_line(project_dir: PathLike, time: str = DEFAULT_TIME) -> str:
+    """crontab-Zeile fuer den taeglichen Nachtlauf. % ist in crontab ein
+    Sonderzeichen (Zeilenumbruch) und wird deshalb als \\% maskiert."""
+    h, m = _parse_time(time)
+    quoted = _sh_quote(str(_as_path(project_dir))).replace("%", "\\%")
+    return f"{m} {h} * * * cd {quoted} && sh run_nightly.sh >/dev/null 2>&1"
+
+
+def format_scheduler_help(project_dir: PathLike, time: str = DEFAULT_TIME) -> str:
+    """Hilfeseite (ASCII-Text, abgesehen vom Pfad selbst) mit beiden Varianten
+    und Hinweisen zu Ruhezustand, a-Shell und Logdateien."""
+    root = _as_path(project_dir)
+    win = windows_commands(root, time)
+    cron = cron_line(root, time)
+    ashell = f"cd {_sh_quote(str(root))} && sh run_nightly.sh"
+    logs = root / "logs"
+    lines = [
+        f"Nachtlauf planen (SPEC 8) - taeglich {time} Uhr",
+        "=" * 50,
+        "Hinweis: Dieser Befehl fuehrt nichts aus - Befehle selbst kopieren.",
+        "Lange Gate-4-Laeufe vor dem Schlafen starten; Rechner muss dann laufen.",
+        "",
+        "1) Windows (Task Scheduler), in cmd.exe ausfuehren:",
+        f"   {win[0]}",
+        "   Sofort testen:",
+        f"   {win[1]}",
+        f'   Entfernen: schtasks /Delete /TN "{TASK_NAME}" /F',
+        "   - Der PC muss an sein und darf nicht im Ruhezustand/Energiesparmodus sein",
+        "     (Aufgabenplanung -> Aufgabe -> Bedingungen: 'Computer zum Ausfuehren",
+        "     reaktivieren' optional). Standard: laeuft nur, wenn du angemeldet bist.",
+        "   - Anderer Python: Umgebungsvariable STRATEGY_DESK_PYTHON auf python.exe setzen.",
+        "",
+        "2) Linux/macOS (cron), mit 'crontab -e' diese Zeile eintragen:",
+        f"   {cron}",
+        "   - cron hat einen kurzen PATH: ggf. STRATEGY_DESK_PYTHON=/pfad/zu/python3",
+        "     vor 'sh run_nightly.sh' setzen.",
+        "",
+        "3) iPad (a-Shell): a-Shell hat kein cron.",
+        "   In der iOS-App 'Kurzbefehle' eine Automation 'Tageszeit' anlegen und als",
+        "   Aktion den a-Shell-Kurzbefehl (Execute Command) mit diesem Befehl nutzen:",
+        f"   {ashell}",
+        "   - iPad muss entsperrt bzw. a-Shell aktiv sein; lange Laeufe besser am PC.",
+        "",
+        f"Logs: {logs / 'nightly_<YYYY-MM-DD>.log'}",
+        "      (stdout+stderr, Kopf/Fuss mit Zeitstempel, Exit-Code).",
+    ]
+    return "\n".join(lines)

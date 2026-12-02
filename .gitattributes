@@ -1,0 +1,4 @@
+# Zeilenenden der Nachtlauf-Wrapper erzwingen (Windows cmd braucht CRLF, sh braucht LF)
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sh text eol=lf
