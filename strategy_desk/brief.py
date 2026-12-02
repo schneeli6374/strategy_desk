@@ -36,6 +36,12 @@ def _one_line(value: Any) -> str:
     return re.sub(r"\s+", " ", str(value if value is not None else "")).strip()
 
 
+def _free_text(value: Any) -> str:
+    """Freitext (z. B. Edge/Wer verliert aus der Ideen-API) einzeilig und mit maskiertem
+    HTML (& < > -> &amp; &lt; &gt;), damit kein Markup aus fremdem Text im Brief landet."""
+    return _one_line(value).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def _is_num(v: Any) -> bool:
     if isinstance(v, bool) or v is None:
         return False
@@ -224,8 +230,8 @@ def _survivor_lines(idea: Dict[str, Any], k: int) -> List[str]:
     return [
         "### %d. %s" % (k, _name(idea)),
         "",
-        "- Edge: %s" % (_one_line(idea.get("edge")) or NA),
-        "- Wer verliert: %s" % (_one_line(idea.get("who_loses")) or NA),
+        "- Edge: %s" % (_free_text(idea.get("edge")) or NA),
+        "- Wer verliert: %s" % (_free_text(idea.get("who_loses")) or NA),
         "- Parameter: aktuell (letzte WF-Fold) %s; Entwicklungsfenster (Gate 1) %s"
         % (_params(g3.get("chosen_params") if g3 else None), _params(g1.get("chosen_params") if g1 else None)),
         "- p-Werte: Gate 2 %s; Gate 4 %s" % (_p(g2.get("p_value") if g2 else None, g2.get("alpha") if g2 else None),

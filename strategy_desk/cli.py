@@ -673,9 +673,10 @@ def cmd_nightly(args: argparse.Namespace, cfg: Config) -> int:
     durchlief (auch ohne Ueberlebende), 1 bei Fehlern (Bericht wird trotzdem geschrieben).
     """
     if getattr(args, "scheduler", False):
+        from .config import project_root
         from .scheduler import format_scheduler_help
 
-        out(format_scheduler_help(cfg.paths.root))
+        out(format_scheduler_help(project_root()))  # Wrapper liegen im Paketordner, nicht unter --root
         return EXIT_OK
     n_ideas = DEFAULT_IDEAS if getattr(args, "ideas", None) is None else int(args.ideas)
     if n_ideas < 1:

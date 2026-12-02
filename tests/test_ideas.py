@@ -6,6 +6,7 @@ import copy
 import inspect
 import json
 import pickle
+import types
 
 import pytest
 
@@ -390,3 +391,101 @@ def test_idea_template_with_run_research(tmp_path):
                                 templates=[tpl], record_usage=False)
     assert [r.template for r in res] == ["tsmom@i07"]
     assert not res[0].is_error and res[0].who_loses.startswith("Contrarian")
+
+
+# ---------------------------------------------------------------------------
+# Pruefer-Funde M1/K1/K2: praeparierte Antworten, Kennzahl-Schreibweisen, Textgrenzen
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("raw, part", [
+    (_good(**{"Sharpe Ratio": 2.1}), "das Modell rechnet nie (SPEC 1)"),
+    (_good(**{"profit-factor": 1.5}), "das Modell rechnet nie (SPEC 1)"),
+    (_good(**{"expected return": 0.3}), "das Modell rechnet nie (SPEC 1)"),
+    (_good(**{"max-drawdown": 0.1}), "das Modell rechnet nie (SPEC 1)"),
+    (_good(notes={"sharpe": 3}), "das Modell rechnet nie (SPEC 1)"),
+    (_good(notes=[{"x": {"Win Rate": 0.6}}]), "das Modell rechnet nie (SPEC 1)"),
+    (_good(notes="ohne Zahlen"), "unerlaubtes Feld 'notes' - das Modell liefert nur Ideen, keine Kennzahlen (SPEC 1)"),
+    (_good(id="i99"), "unerlaubtes Feld 'id'"),
+    (_good(edge="x" * 501), "edge zu lang (501 > 500 Zeichen)"),
+    (_good(who_loses="Haendler, die zu frueh " + "y" * 500), "who_loses zu lang"),
+    (_good(edge="Momentum\nhaelt an"), "edge enthaelt Steuerzeichen (U+000A)"),
+    (_good(who_loses="Contrarian-Haendler,\x1b[31m die verlieren"), "who_loses enthaelt Steuerzeichen (U+001B)"),
+    (_good(who_loses="Contrarian-Haendler​ die zu frueh wetten"), "who_loses enthaelt Steuerzeichen (U+200B)"),
+    (_good(axes={"n": [10 ** 400]}), "Achse 'n': Wert"),
+    (_good(axes={"n": [-(10 ** 400)]}), "Achse 'n': Wert"),
+    (_good(axes={"n": [10 ** 13]}), "Achse 'n': Wert"),
+])
+def test_validate_rejects_review(raw, part):
+    with pytest.raises(IdeaRejected) as ei:
+        validate_idea(raw, 1)
+    assert part in ei.value.reason and ei.value.reason.isascii()
+
+
+def test_text_limits_ok_at_boundary():
+    idea = validate_idea(_good(edge="e" * 500, who_loses="  Contrarian-Haendler, die zu frueh wetten.\n"), 1)
+    assert len(idea.edge) == 500 and idea.who_loses.endswith("wetten.")
+
+
+def _api_raw(text_obj=None, content=None):
+    data = {"stop_reason": "end_turn", "model": "m"}
+    data["content"] = content if content is not None else [{"type": "text", "text": text_obj}]
+    return FakeResp(200, data)
+
+
+@pytest.mark.parametrize("resp", [
+    _api_raw('{"ideas": [{"template": "tsmom", "edge": "e", "who_loses": "Contrarian-Haendler gegen den Trend",'
+             ' "axes": {"n": [%s]}, "symbols": []}]}' % ("9" * 400)),
+    _api_raw(content="kein list"),
+    _api_raw(content={"type": "text"}),
+    _api_raw(content=[None, 3, {"type": "text", "text": None}]),
+    FakeResp(200, {"stop_reason": "end_turn", "content": [{"type": "text", "text": '{"ideas": [1, null, "x", []]}'}]}),
+])
+def test_prepared_answers_never_crash(monkeypatch, resp):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    res = generate_ideas(2, _cfg(), session=FakeSession([resp]))
+    assert res.source == "fallback" and [i.id for i in res.ideas] == ["f01", "f02"]
+    assert "eingebaute Ideenliste" in res.notice
+
+
+def test_unexpected_exceptions_fall_back(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+
+    class Weird:
+        def post(self, *a, **k):
+            return types.SimpleNamespace(status_code="kaputt", headers={})  # int("kaputt") -> ValueError
+
+    res = generate_ideas(1, _cfg(), session=Weird())
+    assert res.source == "fallback" and "ValueError" in res.notice and len(res.ideas) == 1
+
+    def boom(*a, **k):
+        raise RuntimeError("validate kaputt " + KEY)
+
+    good = _ok([_good(), _good(axes={"n": [50]})])
+    calls = {"n": 0}
+    real = ideas.validate_idea
+
+    def flaky(raw, idx, source="api"):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            boom()
+        return real(raw, idx, source=source)
+
+    monkeypatch.setattr(ideas, "validate_idea", flaky)
+    res = generate_ideas(2, _cfg(), session=FakeSession([good]))
+    assert res.source == "api" and [i.id for i in res.ideas] == ["i02"]
+    assert res.rejected[0].reason.startswith("Pruefung fehlgeschlagen (RuntimeError")
+
+
+def test_nightly_level_gets_fallback_on_prepared_answer(monkeypatch, tmp_path, capsys):
+    """Nachtlauf-Ebene (nightly --show-ideas): praeparierte API-Antwort -> eingebaute Liste, Exit 0."""
+    from strategy_desk import cli, net
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", KEY)
+    bad = _api_raw('{"ideas": [{"template": "tsmom", "edge": "e", "who_loses": "Contrarian-Haendler x",'
+                   ' "axes": {"n": [%s]}, "symbols": []}]}' % ("9" * 400))
+    sess = FakeSession([bad])
+    monkeypatch.setattr(net, "default_session", lambda: sess)
+    assert cli.main(["nightly", "--show-ideas", "--ideas", "3", "--root", str(tmp_path)]) == 0
+    cap = capsys.readouterr()
+    assert len(sess.calls) == 1 and KEY not in cap.out + cap.err
+    doc = json.loads((tmp_path / "state" / "ideas_latest.json").read_text(encoding="utf-8"))
+    assert doc["source"] == "fallback" and [i["id"] for i in doc["ideas"]] == ["f01", "f02", "f03"]

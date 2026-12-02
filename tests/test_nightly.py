@@ -357,3 +357,11 @@ def test_run_research_templates_param(monkeypatch, tmp_path):
     assert [c[1] for c in calls] == ["tsmom@t1", "donchian"]
     with pytest.raises(ValueError):
         research.run_research("BTC", cfg, bars=_bars(), progress=False, templates=[])
+
+
+def test_cli_scheduler_uses_package_dir_not_root(tmp_path, capsys):
+    from strategy_desk.config import project_root
+
+    assert cli.main(["nightly", "--scheduler", "--root", str(tmp_path)]) == 0
+    text = capsys.readouterr().out
+    assert str(project_root()) in text and str(tmp_path) not in text

@@ -27,8 +27,10 @@ import json
 import math
 import numbers
 import os
+import re
 import tempfile
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -89,6 +91,15 @@ GENERIC_LOSERS = frozenset({
 })
 
 ALLOWED_KEYS = ("template", "edge", "who_loses", "axes", "symbols")
+MAX_TEXT_LEN = 500           # Hoechstlaenge fuer edge und who_loses (Zeichen)
+MAX_ABS_VALUE = 10 ** 12     # groessere Achsenwerte sind sicher Unsinn (und Overflow-Schutz)
+
+
+def _norm_key(key: Any) -> str:
+    return re.sub("[^a-z]", "", str(key).lower())
+
+
+_METRIC_NORM = frozenset(_norm_key(k) for k in METRIC_FIELDS)
 
 
 class IdeaRejected(ValueError):
@@ -258,9 +269,30 @@ def _model() -> str:
 # ---------------------------------------------------------------------------
 # Pruefung
 # ---------------------------------------------------------------------------
+def _check_text(name: str, value: str) -> None:
+    """Hoechstlaenge und keine Steuerzeichen (ausser dem normalen Leerzeichen)."""
+    if len(value) > MAX_TEXT_LEN:
+        raise IdeaRejected("%s zu lang (%d > %d Zeichen)" % (name, len(value), MAX_TEXT_LEN))
+    for ch in value:
+        if ch != " " and (unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp")
+                          or (ch.isspace())):
+            raise IdeaRejected("%s enthaelt Steuerzeichen (U+%04X)" % (name, ord(ch)))
+
+
+def _has_metric_key(value: Any, depth: int = 0) -> bool:
+    if depth > 20:
+        return False
+    if isinstance(value, dict):
+        return any(_norm_key(k) in _METRIC_NORM or _has_metric_key(v, depth + 1) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_has_metric_key(v, depth + 1) for v in value)
+    return False
+
+
 def _check_who_loses(value: Any) -> str:
     if not isinstance(value, str):
         raise IdeaRejected("kein nennbarer Verlierer = kein Edge (who_loses fehlt)")
+    _check_text("who_loses", value.strip())
     s = value.strip()
     norm = " ".join(s.lower().split()).strip(" .!")
     if not s:
@@ -295,8 +327,13 @@ def _check_axes(tpl: Any, raw_axes: Any) -> Dict[str, List[Any]]:
         is_int = tpl.is_int_axis(key)
         clean: List[Any] = []
         for v in vals:
-            if not _is_number(v) or not math.isfinite(float(v)):
-                raise IdeaRejected("Achse '%s': Wert %s ist keine endliche Zahl" % (key, _short(v, 30)))
+            try:
+                ok = _is_number(v) and math.isfinite(float(v)) and abs(v) <= MAX_ABS_VALUE
+            except (OverflowError, TypeError, ValueError):
+                ok = False
+            if not ok:
+                raise IdeaRejected("Achse '%s': Wert %s ist keine endliche Zahl im erlaubten Bereich"
+                                   % (key, _short(v, 30)))
             if is_int:
                 if not float(v).is_integer():
                     raise IdeaRejected("Achse '%s': Wert %s muss ganzzahlig sein" % (key, _fmt_v(v)))
@@ -345,10 +382,14 @@ def validate_idea(raw: Any, idx: int, source: str = "api") -> Idea:
     """
     if not isinstance(raw, dict):
         raise IdeaRejected("Idee ist kein Objekt (%s)" % type(raw).__name__)
-    metrics = sorted(k for k in raw if isinstance(k, str) and k.strip().lower() in METRIC_FIELDS)
+    extra = [k for k in raw if k not in ALLOWED_KEYS]
+    metrics = [k for k in extra if _norm_key(k) in _METRIC_NORM or _has_metric_key(raw[k])]
     if metrics:
         raise IdeaRejected("Idee enthaelt Kennzahlen - das Modell rechnet nie (SPEC 1): %s"
                            % ", ".join(_short(k, 20) for k in metrics))
+    if extra:
+        raise IdeaRejected("unerlaubtes Feld '%s' - das Modell liefert nur Ideen, keine Kennzahlen (SPEC 1)"
+                           % _short(extra[0], 30))
     name = raw.get("template")
     if not isinstance(name, str) or name not in strategies.REGISTRY:
         raise IdeaRejected("unbekanntes Template '%s'" % _short(name, 40))
@@ -357,6 +398,7 @@ def validate_idea(raw: Any, idx: int, source: str = "api") -> Idea:
     edge = raw.get("edge")
     if not isinstance(edge, str) or not edge.strip():
         raise IdeaRejected("edge fehlt oder ist leer (1 Satz: warum soll das funktionieren?)")
+    _check_text("edge", edge.strip())
     axes = _check_axes(tpl, raw.get("axes"))
     symbols = _check_symbols(raw.get("symbols"))
     src = "fallback" if source == "fallback" else "api"
@@ -523,12 +565,15 @@ def _request(n: int, cfg: Any, session: Any = None,
     if stop == "max_tokens":
         raise IdeasError("Antwort abgeschnitten (max_tokens)")
     text = None
-    for block in data.get("content") or []:
+    content = data.get("content")
+    if not isinstance(content, list):
+        raise IdeasError("Antwort ohne Liste 'content' (stop_reason %s)" % _short(stop, 30))
+    for block in content:
         if isinstance(block, dict) and block.get("type") == "text":
             text = block.get("text")
             break
     if not isinstance(text, str):
-        raise IdeasError("Antwort ohne Text-Block (stop_reason %s)" % _ascii(stop))
+        raise IdeasError("Antwort ohne Text-Block (stop_reason %s)" % _short(stop, 30))
     try:
         parsed = json.loads(text)
     except ValueError as exc:
@@ -569,11 +614,13 @@ def _validate_all(raws: Sequence[Any], source: str, n: int,
             if sig in seen:
                 raise IdeaRejected("doppelte Idee (gleich wie %s)" % seen[sig])
             seen[sig] = idea.id
-        except IdeaRejected as exc:
-            out.rejected.append(Rejected(raw=raw, reason=exc.reason))
+        except Exception as exc:  # IdeaRejected oder unerwarteter Fehler: nur diese Idee verwerfen
+            reason = exc.reason if isinstance(exc, IdeaRejected) else (
+                "Pruefung fehlgeschlagen (%s: %s)" % (type(exc).__name__, _short(exc, 120)))
+            out.rejected.append(Rejected(raw=raw, reason=reason))
             if log is not None:
                 tname = raw.get("template") if isinstance(raw, dict) else None
-                log("Idee %d (%s) verworfen: %s" % (i, _short(tname, 30), _ascii(exc.reason)))
+                log("Idee %d (%s) verworfen: %s" % (i, _short(tname, 30), _ascii(reason)))
             continue
         out.ideas.append(idea)
 
@@ -602,8 +649,10 @@ def generate_ideas(n: int, cfg: Any, session: Any = None,
     else:
         try:
             raws, model = _request(n, cfg, session=session)
-        except IdeasError as exc:
-            out.notice = "Ideen-API nicht verfuegbar (%s) - eingebaute Ideenliste" % _ascii(exc)
+        except Exception as exc:  # Nachtlauf scheitert nie am Ideen-Modul (KeyboardInterrupt geht durch)
+            text = str(exc) if isinstance(exc, IdeasError) else "%s: %s" % (
+                type(exc).__name__, _scrub(exc, _get_key())[:200])
+            out.notice = "Ideen-API nicht verfuegbar (%s) - eingebaute Ideenliste" % _ascii(text)
             _fallback(n, out, log)
         else:
             out.source, out.model = "api", model

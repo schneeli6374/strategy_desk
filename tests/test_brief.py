@@ -177,3 +177,13 @@ def test_utf8_umlauts_written(tmp_path):
     s["edge"] = "Größere Trends überleben"
     p = brief.write_brief(tmp_path / "brief.md", _run(), [s])
     assert "Größere Trends überleben" in p.read_bytes().decode("utf-8")
+
+
+def test_free_text_html_masked(tmp_path):
+    s = _survivor("BTC", "tsmom")
+    s["edge"] = "Trend <script>alert(1)</script> & mehr"
+    s["who_loses"] = "Haendler <img src=x onerror=alert(1)>"
+    text = brief.write_brief(tmp_path / "brief.md", _run(), [s]).read_text(encoding="utf-8")
+    assert "<script>" not in text and "<img" not in text
+    assert "Trend &lt;script&gt;alert(1)&lt;/script&gt; &amp; mehr" in text
+    assert "Haendler &lt;img src=x onerror=alert(1)&gt;" in text
