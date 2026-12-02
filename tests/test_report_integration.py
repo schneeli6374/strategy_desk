@@ -246,3 +246,25 @@ def test_help_mentions_rebuild(capsys):
     _ascii(text)
     assert "python -m strategy_desk research --rebuild results/2026-12-02/results.jsonl" in text
     assert "--run-id ID" in text and "dashboard.html" in text and "brief.md" in text
+
+
+def test_failed_symbol_appears_in_log_and_brief(monkeypatch, tmp_path):
+    """Symbol, das nicht geladen werden kann, steht als failed_symbols im Log und im Brief."""
+    from strategy_desk import cli, report, research
+    from strategy_desk.net import DataError
+
+    real = research.run_research
+
+    def flaky(sym, cfg, *a, **k):
+        if sym == "NOPE":
+            raise DataError("NOPE: keine Daten")
+        return real(sym, cfg, *a, **k)
+
+    monkeypatch.setattr(research, "run_research", flaky)
+    args = _small_research_args(tmp_path, "--symbols", "BTC", "NOPE", "--strategy", "tsmom")
+    assert cli.main(args) == 1
+    files = sorted((tmp_path / "results").glob("*/results.jsonl"))
+    runs, ideas = report.load_jsonl(files[-1])
+    assert runs[-1]["failed_symbols"] == ["NOPE"]
+    brief = (files[-1].parent / "brief.md").read_text(encoding="utf-8")
+    assert "NOPE" in brief
