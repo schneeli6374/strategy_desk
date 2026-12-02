@@ -106,6 +106,7 @@ class GateResult:
     chosen_params: Optional[Dict[str, Any]] = None
     sweep: Optional[SweepResult] = None
     seconds: float = 0.0
+    wf: Optional[Any] = None    # Gate 3/4: walkforward.WFResult der echten Daten
 
 
 # ---------------------------------------------------------------------------

@@ -68,7 +68,7 @@ BOOM = Template(name="boom_test", axes={"n": (5, 10, 20)}, defaults={"n": 10}, p
 def test_gate_result_fields_complete():
     names = [f.name for f in dataclasses.fields(GateResult)]
     assert names == ["gate", "name", "passed", "reason", "metrics", "p_value", "perm_values", "n_perm",
-                     "n_perm_done", "early_stopped", "chosen_params", "sweep", "seconds"]
+                     "n_perm_done", "early_stopped", "chosen_params", "sweep", "seconds", "wf"]
 
 
 def test_prepare_matrix_full_series():

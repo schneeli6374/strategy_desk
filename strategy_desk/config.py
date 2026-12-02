@@ -158,6 +158,17 @@ class GateConfig:
     g2_alpha: float = 0.01          # Gate 2 bestanden bei p < 1 %
     seed: int = 12345               # Basis-Seed der Permutationen (Seed_i = seed + i)
     chunk_size: int = 50            # feste Blockgroesse fuer Fortschritt/fruehen Abbruch (unabhaengig von --workers)
+    # Gate 3 (Walk-forward)
+    wf_step_days: int = 30          # OOS-Schritt je Fold (Tage)
+    wf_last_fold_min_frac: float = 1.0 / 3.0  # letzte Fold nur, wenn >= 1/3 Schrittlaenge
+    g3_min_pf: float = 1.10
+    g3_min_sharpe: float = 0.5
+    g3_min_profitable_folds: float = 0.5   # Anteil Folds mit Return > 0
+    # Gate 4 (Walk-forward-Permutation)
+    g4_alpha_short: float = 0.05    # OOS < g4_long_oos_days
+    g4_alpha_long: float = 0.01     # OOS >= g4_long_oos_days
+    g4_long_oos_days: int = 730     # 2 Jahre
+    seed4: int = 54321              # Basis-Seed der Gate-4-Permutationen (Seed_i = seed4 + i)
 
 
 @dataclass
@@ -224,8 +235,23 @@ class Config:
             raise ValueError("gates.g2_alpha muss in (0, 1) liegen")
         if g.g1_max_pf < g.g1_min_pf or g.g1_max_sharpe < g.g1_min_sharpe:
             raise ValueError("gates: Obergrenzen muessen >= Untergrenzen sein")
-        if isinstance(g.seed, bool) or not isinstance(g.seed, int) or g.seed < 0:
-            raise ValueError("gates.seed muss eine ganze Zahl >= 0 sein, nicht %r" % (g.seed,))
+        for name in ("seed", "seed4"):
+            val = getattr(g, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError("gates.%s muss eine ganze Zahl >= 0 sein, nicht %r" % (name, val))
+        for name in ("g3_min_pf", "g3_min_sharpe", "g3_min_profitable_folds", "wf_last_fold_min_frac",
+                     "g4_alpha_short", "g4_alpha_long"):
+            val = getattr(g, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError("gates.%s muss eine endliche Zahl sein, nicht %r" % (name, val))
+        for name in ("g4_alpha_short", "g4_alpha_long"):
+            if not 0.0 < getattr(g, name) < 1.0:
+                raise ValueError("gates.%s muss in (0, 1) liegen" % name)
+        if not 0.0 <= g.g3_min_profitable_folds <= 1.0 or not 0.0 < g.wf_last_fold_min_frac <= 1.0:
+            raise ValueError("gates.g3_min_profitable_folds in [0,1], gates.wf_last_fold_min_frac in (0,1]")
+        for name in ("wf_step_days", "g4_long_oos_days"):
+            if int(getattr(g, name)) < 1:
+                raise ValueError("gates.%s muss >= 1 sein" % name)
         for name in ("wf_min_days", "g1_min_trades", "chunk_size"):
             if int(getattr(g, name)) < 1:
                 raise ValueError("gates.%s muss >= 1 sein" % name)
@@ -344,6 +370,8 @@ def config_from_args(args) -> Config:
 
 SPEC_ALPHA_G2 = 0.01
 SPEC_PERM2 = 1000
+SPEC_PERM4 = 200
+SPEC_ALPHA_G4 = (0.05, 0.01)  # OOS < 2 Jahre / >= 2 Jahre
 
 
 def spec_warnings(cfg: "Config") -> List[str]:
@@ -354,4 +382,16 @@ def spec_warnings(cfg: "Config") -> List[str]:
         out.append("g2_alpha %g > %g (SPEC verlangt p < 1 %%)" % (alpha, SPEC_ALPHA_G2))
     if int(cfg.perm2) < SPEC_PERM2:
         out.append("nur %d Permutationen (SPEC: %d)" % (int(cfg.perm2), SPEC_PERM2))
+    return out
+
+
+def spec_warnings_g4(cfg: "Config") -> List[str]:
+    """Wie spec_warnings, fuer Gate 4 (>= 200 Permutationen, alpha 5 % / 1 %)."""
+    out: List[str] = []
+    g = cfg.gates
+    if float(g.g4_alpha_short) > SPEC_ALPHA_G4[0] or float(g.g4_alpha_long) > SPEC_ALPHA_G4[1]:
+        out.append("Gate-4-alpha %g / %g lockerer als SPEC (%g / %g)" % (
+            g.g4_alpha_short, g.g4_alpha_long, SPEC_ALPHA_G4[0], SPEC_ALPHA_G4[1]))
+    if int(cfg.perm4) < SPEC_PERM4:
+        out.append("nur %d Gate-4-Permutationen (SPEC: >= %d)" % (int(cfg.perm4), SPEC_PERM4))
     return out
