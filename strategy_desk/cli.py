@@ -52,6 +52,7 @@ COMMANDS: Dict[str, tuple] = {
             "research --source synthetic --synthetic 0.5 --perm2 100 --perm4 50 --workers 1",
             "research --symbols BTC --tf 4h --perm2 1000 --perm4 200 --workers 4",
             "research --symbols BTC ETH --strategy tsmom,donchian --objective sharpe",
+            "research --rebuild results/2026-12-02/results.jsonl",
         ],
     ),
     "nightly": (
@@ -174,6 +175,12 @@ COMMAND_NOTES: Dict[str, tuple] = {
         "Exit-Code 0 = Lauf technisch durchgelaufen (auch wenn alles abgelehnt oder",
         "insufficient_data), 1 = Fehler (Daten nicht ladbar, Template-Fehler, Zaehler-Datei",
         "beschaedigt).",
+        "Ergebnisse: jeder Lauf haengt seine Zeilen an <root>/results/<UTC-Datum>/results.jsonl an",
+        "(nie ueberschrieben) und schreibt daneben dashboard.html und brief.md (zeigen den",
+        "letzten Lauf der Datei). --rebuild PFAD erzeugt dashboard.html und brief.md aus einer",
+        "vorhandenen results.jsonl (oder ihrem Ordner) neu - ohne Rechnen, ohne Daten zu laden;",
+        "--run-id ID waehlt einen frueheren Lauf (Standard: der letzte), z. B.:",
+        "  %s research --rebuild results/2026-12-02/results.jsonl" % PROG,
         "Schneller Probelauf (kurzes Entwicklungsfenster, wenige Permutationen):",
         "  %s research --source synthetic --synthetic 0.5 --train-days 365 "
         "--set gates.wf_min_days=90 --perm2 100 --perm4 100" % PROG,
@@ -355,6 +362,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "(Standard: alle: ema_cross donchian rsi_revert zscore_revert tsmom)")
     g.add_argument("--objective", choices=["pf", "sharpe"], default=None,
                    help="Optimierungsziel (Standard: pf)")
+    g = p.add_argument_group("Ergebnisse neu erzeugen")
+    g.add_argument("--rebuild", default=None, metavar="PFAD",
+                   help="nichts rechnen: dashboard.html und brief.md aus PFAD (results.jsonl oder "
+                        "ihr Ordner) neu schreiben, z. B. --rebuild results/2026-12-02/results.jsonl")
+    g.add_argument("--run-id", dest="run_id", default=None, metavar="ID",
+                   help="mit --rebuild: diesen Lauf zeigen (Standard: letzter Lauf der Datei)")
     p.set_defaults(func=cmd_research)
 
     p = add("nightly", [root_p, data_p, research_p])
@@ -541,12 +554,20 @@ def cmd_research(args: argparse.Namespace, cfg: Config) -> int:
     Statuszeilen gehen nach stderr. Exit 0, wenn der Lauf technisch durchlief (auch wenn
     alles abgelehnt oder insufficient_data), 1 bei Ladefehlern oder Template-Fehlern.
     """
-    from . import oos_usage, research
+    if getattr(args, "rebuild", None):
+        return _rebuild_outputs(args.rebuild, getattr(args, "run_id", None))
+    if getattr(args, "run_id", None):
+        raise ValueError("--run-id nur zusammen mit --rebuild PFAD")
+    from datetime import datetime, timezone
+
+    from . import oos_usage, report, research
     from .net import DataError
 
     names = research.resolve_templates(cfg)  # unbekanntes Template -> ValueError (Exit 1)
     usage_file = oos_usage.usage_path(cfg)
     oos_usage.load_usage(usage_file)  # beschaedigt -> DataError (Exit 1), Datei bleibt unveraendert
+    started = datetime.now(timezone.utc)
+    run_id = report.new_run_id(started)
     out(research.format_header(cfg, names))
     min_p = 1.0 / (1.0 + cfg.perm2)
     if min_p >= cfg.gates.g2_alpha:
@@ -584,7 +605,89 @@ def cmd_research(args: argparse.Namespace, cfg: Config) -> int:
         err("%d von %d Symbolen fehlgeschlagen." % (failed, len(cfg.data.symbols)))
     if n_err:
         err("%d Idee(n) mit Fehler (Urteil 'fehler')." % n_err)
+    run_meta = {
+        "run_id": run_id,
+        "started_utc": started,
+        "finished_utc": datetime.now(timezone.utc),
+        "command": "research",
+        "symbols": list(cfg.data.symbols),
+        "templates": list(names),
+    }
+    if not _write_outputs(cfg, results, run_meta):
+        return EXIT_ERROR
     return EXIT_ERROR if (failed or n_err) else EXIT_OK
+
+
+OUTPUT_FILES = ("results.jsonl", "dashboard.html", "brief.md")
+
+
+def _render_views(jsonl: Path, run_id: Optional[str] = None) -> tuple:
+    """dashboard.html + brief.md neben jsonl aus deren Inhalt (Lauf run_id, Standard: letzter).
+
+    Arbeitet nur auf der Datei (nie auf Python-Objekten des Laufs): gleiche Datei ->
+    byte-identische Ausgaben, egal ob direkt nach dem Lauf oder mit --rebuild.
+    Rueckgabe: (gezeigte Lauf-ID, [dashboard-Pfad, brief-Pfad]).
+    """
+    from . import brief, dashboard, report
+
+    runs, ideas = report.load_jsonl(jsonl)
+    run, run_ideas = report.select_run(runs, ideas, run_id)
+    dash = jsonl.parent / OUTPUT_FILES[1]
+    brief_path = jsonl.parent / OUTPUT_FILES[2]
+    dashboard.write_dashboard(dash, run, run_ideas)
+    brief.write_brief(brief_path, run, run_ideas)
+    return run.get("run_id"), [dash, brief_path]
+
+
+def _print_paths(paths: Sequence[Path], run_id: object) -> None:
+    out("")
+    out("Ergebnisse (Lauf %s):" % run_id)
+    for name, path in zip(OUTPUT_FILES[len(OUTPUT_FILES) - len(paths):], paths):
+        out("  %-15s %s" % (name, path))
+
+
+def _write_outputs(cfg: Config, results: Sequence, run_meta: dict) -> bool:
+    """results.jsonl anhaengen, dann dashboard.html + brief.md (letzter Lauf) schreiben.
+
+    Rueckgabe False nach klarer Fehlermeldung (Schreib-/Lesefehler), sonst True.
+    """
+    from . import report
+    from .net import DataError
+
+    try:
+        jsonl = report.write_run(cfg, results, run_meta)
+    except (OSError, ValueError, DataError) as exc:
+        err("FEHLER: results.jsonl konnte nicht geschrieben werden (%s): %s"
+            % (report.results_dir(cfg, run_meta["started_utc"]), exc))
+        return False
+    try:
+        _shown, views = _render_views(Path(jsonl))
+    except (OSError, ValueError, DataError) as exc:
+        err("FEHLER: dashboard.html/brief.md konnten nicht geschrieben werden (%s): %s" % (jsonl, exc))
+        err("results.jsonl ist geschrieben: %s (neu erzeugen mit: %s research --rebuild %s)"
+            % (jsonl, PROG, jsonl))
+        return False
+    _print_paths([Path(jsonl)] + views, run_meta["run_id"])
+    return True
+
+
+def _rebuild_outputs(path: str, run_id: Optional[str]) -> int:
+    """research --rebuild PFAD: nur dashboard.html + brief.md neu schreiben (nichts rechnen/laden)."""
+    from . import report
+    from .net import DataError
+
+    p = Path(path).expanduser()
+    jsonl = p / report.RESULTS_FILENAME if p.is_dir() else p
+    if not jsonl.is_file():
+        raise DataError("results.jsonl nicht gefunden: %s" % jsonl)
+    try:
+        shown, views = _render_views(jsonl, run_id)
+    except OSError as exc:
+        err("FEHLER: dashboard.html/brief.md konnten nicht geschrieben werden (%s): %s" % (jsonl.parent, exc))
+        return EXIT_ERROR
+    out("Neu erzeugt aus %s (nichts gerechnet)." % jsonl)
+    _print_paths(views, shown)
+    return EXIT_OK
 
 
 def cmd_placeholder(name: str) -> int:

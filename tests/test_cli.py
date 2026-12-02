@@ -484,6 +484,8 @@ def test_research_subprocess_workers_identical(tmp_path):
         text = proc.stdout.decode("ascii")
         assert "--- Gate 4: Walk-forward-Permutation" in text and "20 von 20 gerechnet" in text  # Gate 4 gerechnet
         assert b"Gate 2:" in proc.stderr and b"Gate 4:" in proc.stderr and b"[BTC 1/1] tsmom" in proc.stderr
+        text, sep, paths = text.partition("\nErgebnisse (Lauf ")  # Lauf-ID und Pfade je Lauf verschieden
+        assert sep and str(root / "results") in paths and paths.rstrip().endswith("brief.md")
         keep = [ln for ln in text.splitlines()
                 if not ln.startswith(("Laufzeit", "Start (UTC)", "Zeitraum", "Gate 2   ", "Gate 4   "))]
         outs.append("\n".join(keep))
