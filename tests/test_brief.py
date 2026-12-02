@@ -89,7 +89,7 @@ def test_survivor_no_warning_names_first_in_run_order():
     assert "### 1. tsmom auf BTC" in text and "### 2. donchian auf ETH" in text
     assert "aktuell (letzte WF-Fold) k=1.5, n=50; Entwicklungsfenster (Gate 1) n=40" in text
     assert "Gate 2 p = 0.0099 (alpha 0.01); Gate 4 p = 0.0196 (alpha 0.05)" in text
-    assert "PF 1.20, Sharpe 0.90, Gesamtreturn 12.34 %, profitable Folds 9/14, OOS 420 Tage" in text
+    assert "PF 1.20, Sharpe 0.90, Gesamtrendite 12.34 %, profitable Folds 9/14, OOS 420 Tage" in text
     assert "# Morgen-Brief 2026-12-02" in text and "20261202T031500Z-a1b2c3" in text
     assert "SPEC-Warnungen: keine" in text
     assert "Zaehlerstand je OOS-Fenster: BTC|4h|synthetic|2026-01-01: 2" in text
@@ -149,7 +149,7 @@ def test_empty_run_and_missing_values_are_na():
     s["gates"][2]["metrics"] = {"pf": None, "sharpe": float("nan")}
     s["gates"][1]["p_value"] = None
     text = brief.render_brief(_run(), [s])
-    assert "PF n/a, Sharpe n/a, Gesamtreturn n/a, profitable Folds n/a, OOS n/a Tage" in text
+    assert "PF n/a, Sharpe n/a, Gesamtrendite n/a, profitable Folds n/a, OOS n/a Tage" in text
     assert "Gate 2 n/a; Gate 4 p = 0.0196" in text
 
 

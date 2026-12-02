@@ -188,6 +188,16 @@ def _parse_time(s: Any) -> Optional[datetime]:
     return dt
 
 
+OBJ_LABELS = {"pf": "Profit-Faktor (pf)", "sharpe": "Sharpe-Quote (sharpe)"}
+
+
+def _obj(o: Any) -> str:
+    """Zielgroesse verstaendlich: pf -> Profit-Faktor (pf)."""
+    if o is None or o == "":
+        return ""
+    return OBJ_LABELS.get(str(o), str(o))
+
+
 def _params(p: Any) -> str:
     if not isinstance(p, dict) or not p:
         return "keine"
@@ -258,7 +268,7 @@ def _nice_ticks(lo: float, hi: float, n: int = 5) -> List[float]:
     return ticks
 
 
-def _histogram_svg(values: Sequence[float], real: Optional[float], label: str) -> str:
+def _histogram_svg(values: Sequence[float], real: Optional[float], label: str, mobile: bool = False) -> str:
     vals = [v for v in (_finite(x) for x in values) if v is not None]
     if not vals:
         return ""
@@ -273,7 +283,7 @@ def _histogram_svg(values: Sequence[float], real: Optional[float], label: str) -
         i = int((v - lo) / width)
         counts[min(max(i, 0), HIST_BINS - 1)] += 1
     cmax = max(counts)
-    W, H, L, R, T, B = 640.0, 270.0, 52.0, 18.0, 34.0, 50.0
+    W, H, L, R, T, B = (380.0, 250.0, 44.0, 12.0, 34.0, 50.0) if mobile else (640.0, 270.0, 52.0, 18.0, 34.0, 50.0)
     pw, ph = W - L - R, H - T - B
 
     def X(v: float) -> float:
@@ -282,8 +292,8 @@ def _histogram_svg(values: Sequence[float], real: Optional[float], label: str) -
     def Y(c: float) -> float:
         return T + ph - c / cmax * ph
 
-    out = ['<svg class="chart" viewBox="0 0 %d %d" role="img" aria-label="%s">'
-           % (W, H, _e("Histogramm: " + label))]
+    out = ['<svg class="chart %s" viewBox="0 0 %d %d" role="img" aria-label="%s">'
+           % ("mob" if mobile else "desk", W, H, _e("Histogramm: " + label))]
     # y-Achse (Anzahl)
     yt = sorted(set(int(round(t)) for t in _nice_ticks(0.0, float(cmax), 4) if t >= 0))
     for t in yt:
@@ -302,7 +312,7 @@ def _histogram_svg(values: Sequence[float], real: Optional[float], label: str) -
     # x-Achse
     out.append('<line class="axis" x1="%s" y1="%s" x2="%s" y2="%s"/>' % (_c(L), _c(T + ph), _c(W - R), _c(T + ph)))
     out.append('<line class="axis" x1="%s" y1="%s" x2="%s" y2="%s"/>' % (_c(L), _c(T), _c(L), _c(T + ph)))
-    for t in _nice_ticks(lo, hi, 6):
+    for t in _nice_ticks(lo, hi, 4 if mobile else 6):
         if t < lo - 1e-12 or t > hi + 1e-12:
             continue
         x = X(t)
@@ -322,7 +332,7 @@ def _histogram_svg(values: Sequence[float], real: Optional[float], label: str) -
     return "".join(out)
 
 
-def _equity_svg(eq: Dict[str, Any], folds: Sequence[Dict[str, Any]]) -> str:
+def _equity_svg(eq: Dict[str, Any], folds: Sequence[Dict[str, Any]], mobile: bool = False) -> str:
     times = _list(eq.get("times"))
     vals_raw = _list(eq.get("values"))
     pts: List[Tuple[Optional[datetime], float]] = []
@@ -344,7 +354,7 @@ def _equity_svg(eq: Dict[str, Any], folds: Sequence[Dict[str, Any]]) -> str:
     ylo, yhi = min(ys + [1.0]), max(ys + [1.0])
     pad = (yhi - ylo) * 0.06 or 0.05
     ylo, yhi = ylo - pad, yhi + pad
-    W, H, L, R, T, B = 640.0, 270.0, 56.0, 18.0, 16.0, 46.0
+    W, H, L, R, T, B = (380.0, 250.0, 48.0, 12.0, 16.0, 46.0) if mobile else (640.0, 270.0, 56.0, 18.0, 16.0, 46.0)
     pw, ph = W - L - R, H - T - B
 
     def X(x: float) -> float:
@@ -353,7 +363,8 @@ def _equity_svg(eq: Dict[str, Any], folds: Sequence[Dict[str, Any]]) -> str:
     def Y(y: float) -> float:
         return T + ph - (y - ylo) / (yhi - ylo) * ph
 
-    out = ['<svg class="chart" viewBox="0 0 %d %d" role="img" aria-label="Walk-forward-Equity-Kurve">' % (W, H)]
+    out = ['<svg class="chart %s" viewBox="0 0 %d %d" role="img" aria-label="Walk-forward-Equity-Kurve">'
+           % ("mob" if mobile else "desk", W, H)]
     for t in _nice_ticks(ylo, yhi, 5):
         if t < ylo or t > yhi:
             continue
@@ -374,7 +385,7 @@ def _equity_svg(eq: Dict[str, Any], folds: Sequence[Dict[str, Any]]) -> str:
     out.append('<polyline class="eq" points="%s"/>' % " ".join("%s,%s" % (_c(X(x)), _c(Y(y))) for x, y in zip(xs, ys)))
     out.append('<line class="axis" x1="%s" y1="%s" x2="%s" y2="%s"/>' % (_c(L), _c(T + ph), _c(W - R), _c(T + ph)))
     out.append('<line class="axis" x1="%s" y1="%s" x2="%s" y2="%s"/>' % (_c(L), _c(T), _c(L), _c(T + ph)))
-    nt = 5
+    nt = 3 if mobile else 5
     for j in range(nt):
         x = xlo + (xhi - xlo) * j / (nt - 1)
         if use_time:
@@ -383,8 +394,8 @@ def _equity_svg(eq: Dict[str, Any], folds: Sequence[Dict[str, Any]]) -> str:
             lab = "%d" % int(round(x))
         anchor = "start" if j == 0 else ("end" if j == nt - 1 else "middle")
         out.append('<line class="axis" x1="%s" y1="%s" x2="%s" y2="%s"/>' % (_c(X(x)), _c(T + ph), _c(X(x)), _c(T + ph + 5)))
-        out.append('<text class="tick%s" x="%s" y="%s" text-anchor="%s">%s</text>'
-                   % (" mid" if j in (1, nt - 2) else "", _c(X(x)), _c(T + ph + 20), anchor, _e(lab)))
+        out.append('<text class="tick" x="%s" y="%s" text-anchor="%s">%s</text>'
+                   % (_c(X(x)), _c(T + ph + 18), anchor, _e(lab)))
     out.append('<text class="axtitle" x="%s" y="%s" text-anchor="middle">%s</text>'
                % (_c(L + pw / 2), _c(H - 6), "Datum (Out-of-sample)" if use_time else "Messpunkt"))
     out.append('<text class="axtitle" x="14" y="%s" text-anchor="middle" transform="rotate(-90 14 %s)">Equity (Start = 1)</text>'
@@ -473,18 +484,18 @@ def _sweep_html(sw: Dict[str, Any]) -> str:
     pfg = _list(sw.get("pf_grid"))
     fin = [v for v in (_finite(x) for x in grid) if v is not None]
     lo, hi = (min(fin), max(fin)) if fin else (0.0, 0.0)
-    obj = str(sw.get("objective") or "Zielwert")
+    obj = _obj(sw.get("objective")) or "Zielwert"
 
-    def cell(i: int) -> str:
-        v = _finite(grid[i])
+    def cell(i: int, src: List[Any], lo: float, hi: float, mark_peak: bool) -> str:
+        v = _finite(src[i])
         cls = []
         mark = ""
         if i == chosen:
             cls.append("chosen")
-            mark += '<span class="mk" aria-label="Wahl">●</span>'
-        if i == peak:
+            mark += '<span class="mk" aria-label="Wahl">\u25cf</span>'
+        if mark_peak and i == peak:
             cls.append("peak")
-            mark += '<span class="mk" aria-label="Spitze">▲</span>'
+            mark += '<span class="mk" aria-label="Spitze">\u25b2</span>'
         style = ""
         if v is not None:
             a = 0.08 + 0.52 * ((v - lo) / (hi - lo) if hi > lo else 1.0)
@@ -492,33 +503,46 @@ def _sweep_html(sw: Dict[str, Any]) -> str:
         tip = "%s %s; geglättet %s; PF %s" % (_e(obj), _e(_num(grid[i])),
                                              _e(_num(smoothed[i] if i < len(smoothed) else None)),
                                              _e(_num(pfg[i] if i < len(pfg) else None)))
-        return '<td class="%s"%s title="%s">%s%s</td>' % (" ".join(["hm"] + cls), style, tip, _e(_num(grid[i])), mark)
+        return '<td class="%s"%s title="%s">%s%s</td>' % (" ".join(["hm"] + cls), style, tip, _e(_num(src[i])), mark)
 
-    rows = []
-    if len(shape) == 1:
-        name, vals = axes[0]
-        rows.append('<table class="heat"><thead><tr><th scope="row">%s</th>%s</tr></thead><tbody><tr><th scope="row">%s</th>%s</tr></tbody></table>'
+    def table(src: List[Any], row_label: str, mark_peak: bool) -> str:
+        f = [v for v in (_finite(x) for x in src) if v is not None]
+        lo, hi = (min(f), max(f)) if f else (0.0, 0.0)
+
+        def c(i: int) -> str:
+            return cell(i, src, lo, hi, mark_peak)
+        if len(shape) == 1:
+            name, vals = axes[0]
+            return ('<table class="heat"><thead><tr><th scope="row">%s</th>%s</tr></thead><tbody><tr><th scope="row">%s</th>%s</tr></tbody></table>'
                     % (_e(name), "".join('<th scope="col">%s</th>' % _e(_num(v)) for v in vals),
-                       _e(obj), "".join(cell(i) for i in range(shape[0]))))
-    elif len(shape) == 2:
-        (n0, v0), (n1, v1) = axes
-        head = '<tr><th scope="col">%s ↓ / %s →</th>%s</tr>' % (
-            _e(n0), _e(n1), "".join('<th scope="col">%s</th>' % _e(_num(v)) for v in v1))
-        body = "".join('<tr><th scope="row">%s</th>%s</tr>' % (_e(_num(v0[r])), "".join(cell(r * shape[1] + c) for c in range(shape[1])))
-                       for r in range(shape[0]))
-        rows.append('<table class="heat"><thead>%s</thead><tbody>%s</tbody></table>' % (head, body))
-    else:
-        head = "".join('<th scope="col">%s</th>' % _e(n) for n, _ in axes) + '<th scope="col">%s</th>' % _e(obj)
+                       _e(row_label), "".join(c(i) for i in range(shape[0]))))
+        if len(shape) == 2:
+            (n0, v0), (n1, v1) = axes
+            head = '<tr><th scope="col">%s \u2193 / %s \u2192</th>%s</tr>' % (
+                _e(n0), _e(n1), "".join('<th scope="col">%s</th>' % _e(_num(v)) for v in v1))
+            body = "".join('<tr><th scope="row">%s</th>%s</tr>' % (_e(_num(v0[r])), "".join(c(r * shape[1] + k) for k in range(shape[1])))
+                           for r in range(shape[0]))
+            return '<table class="heat"><thead>%s</thead><tbody>%s</tbody></table>' % (head, body)
+        head = "".join('<th scope="col">%s</th>' % _e(n) for n, _ in axes) + '<th scope="col">%s</th>' % _e(row_label)
         body = []
         for i in range(total):
-            c = _unravel(i, shape)
-            body.append("<tr>%s%s</tr>" % ("".join("<td>%s</td>" % _e(_num(axes[j][1][c[j]])) for j in range(len(shape))), cell(i)))
-        rows.append('<table class="heat list"><thead><tr>%s</tr></thead><tbody>%s</tbody></table>' % (head, "".join(body)))
-    out = ['<div class="tw">', rows[0], "</div>"]
-    out.append('<p class="legend"><span class="lg chosen">● Wahl (Mitte des Plateaus, geglättet)</span> '
-               '<span class="lg peak">▲ rohe Spitze (bester Einzelwert)</span> '
-               '<span class="lg"><span class="sw lo"></span> niedrig → <span class="sw hi"></span> hoch (%s; Wertebereich %s bis %s)</span></p>'
-               % (_e(obj), _e(_num(lo if fin else None)), _e(_num(hi if fin else None))))
+            cc = _unravel(i, shape)
+            body.append("<tr>%s%s</tr>" % ("".join("<td>%s</td>" % _e(_num(axes[j][1][cc[j]])) for j in range(len(shape))), c(i)))
+        return '<table class="heat list"><thead><tr>%s</tr></thead><tbody>%s</tbody></table>' % (head, "".join(body))
+
+    border = sw.get("at_border") is True
+    out = ['<div class="tw">', table(grid, obj, True), "</div>"]
+    choice = ("\u25cf Wahl: Mitte des geglätteten Plateaus \u2013 liegt hier am Gitterrand; das echte Plateau "
+              "kann außerhalb des Gitters liegen" if border else "\u25cf Wahl (Mitte des geglätteten Plateaus)")
+    out.append('<p class="legend"><span class="lg chosen">%s</span> '
+               '<span class="lg peak">\u25b2 rohe Spitze (bester Einzelwert)</span> '
+               '<span class="lg"><span class="sw lo"></span> niedrig \u2192 <span class="sw hi"></span> hoch (%s; Wertebereich %s bis %s)</span></p>'
+               % (_e(choice), _e(obj), _e(_num(lo if fin else None)), _e(_num(hi if fin else None))))
+    if len(smoothed) == total:
+        out.append('<details class="smooth"><summary>Geglättete Werte (Grundlage der Wahl)</summary>'
+                   '<p class="cap">Jede Zelle gemittelt mit ihren Nachbarn (SPEC-Glättung). Die Wahl ist das Maximum dieser '
+                   'Tabelle; am Gitterrand gehen weniger Nachbarn ein, deshalb kann die Wahl dort liegen, obwohl die '
+                   'Rohwerte anders aussehen.</p><div class="tw">%s</div></details>' % table(smoothed, "geglättet", False))
     facts = [
         ("Gewählte Parameter", _params(sw.get("chosen_params"))),
         ("Zielwert an der Wahl", _num(sw.get("value_at"))),
@@ -529,9 +553,6 @@ def _sweep_html(sw: Dict[str, Any]) -> str:
         ("Plateau in Ordnung", _num(sw.get("plateau_ok")) if isinstance(sw.get("plateau_ok"), bool) else "n/a"),
     ]
     out.append(_dl(facts))
-    if sw.get("at_border") is True:
-        out.append('<p class="note warn">Hinweis: Die Wahl liegt am Rand des Gitters – das Optimum könnte '
-                   'außerhalb des getesteten Bereichs liegen.</p>')
     reasons = [r for r in _list(sw.get("reasons")) if r]
     if reasons:
         out.append('<ul class="reasons">%s</ul>' % "".join("<li>%s</li>" % _e(r) for r in reasons))
@@ -561,7 +582,7 @@ def _gate_card(n: int, g: Optional[Dict[str, Any]], reached_text: str) -> str:
     m = g.get("metrics") if isinstance(g.get("metrics"), dict) else {}
     items = [(label, _fmt(m.get(key), kind)) for key, label, kind in GATE_METRICS.get(n, []) if key in m]
     if g.get("chosen_params") is not None:
-        items.insert(0, ("Parameter", _params(g.get("chosen_params"))))
+        items.insert(0, ("Parameter (letzte Fold)" if n in (3, 4) else "Parameter", _params(g.get("chosen_params"))))
     if _finite(g.get("n_perm")) or g.get("perm_values"):
         txt = "%s von %s" % (_num(g.get("n_perm_done")), _num(g.get("n_perm")))
         if g.get("early_stopped") is True:
@@ -583,13 +604,15 @@ def _gate_card(n: int, g: Optional[Dict[str, Any]], reached_text: str) -> str:
     return "".join(out)
 
 
-def _hist_block(n: int, g: Dict[str, Any]) -> str:
+def _hist_block(n: int, g: Dict[str, Any], idea_obj: Any = None) -> str:
     vals = _list(g.get("perm_values"))
     m = g.get("metrics") if isinstance(g.get("metrics"), dict) else {}
     real = _finite(m.get("real"))
-    obj = m.get("objective")
-    label = "Zielwert%s der Permutationen" % (" (%s)" % obj if obj else "")
+    obj = _obj(m.get("objective") or idea_obj)
+    label = "%s der Permutationen" % (obj or "Zielwert")
     svg = _histogram_svg(vals, real, label)
+    if svg:
+        svg += _histogram_svg(vals, real, label, mobile=True)
     if not svg:
         return ""
     title = "Gate %d: %s" % (n, "Permutationstest auf den Entwicklungsdaten" if n == 2 else "Walk-forward-Permutationstest")
@@ -626,7 +649,8 @@ def _folds_table(folds: List[Dict[str, Any]]) -> str:
             rows.append('<tr><td colspan="10" class="muted">… %d weitere Folds ausgelassen …</td></tr>' % (n - 2 * (FOLD_ROWS_MAX // 2)))
             continue
         rows.append("<tr>%s</tr>" % "".join("<td>%s</td>" % _e(x) for x in (
-            _num(f.get("k")), _ts(f.get("oos_start_time")), _ts(f.get("oos_end_time")), _params(f.get("params")),
+            _num(f["k"] + 1) if isinstance(f.get("k"), int) and not isinstance(f.get("k"), bool) else _num(f.get("k")),
+            _ts(f.get("oos_start_time")), _ts(f.get("oos_end_time")), _params(f.get("params")),
             _pct(f.get("oos_return")), _num(f.get("oos_pf")), _num(f.get("oos_sharpe")), _num(f.get("n_trades")),
             _num(f.get("profitable")) if isinstance(f.get("profitable"), bool) else "n/a",
             _num(f.get("plateau_ok")) if isinstance(f.get("plateau_ok"), bool) else "n/a")))
@@ -644,6 +668,8 @@ def _wf_block(g: Dict[str, Any]) -> str:
     folds = [f for f in _list(wf.get("folds")) if isinstance(f, dict)]
     eq = wf.get("equity") if isinstance(wf.get("equity"), dict) else {}
     svg = _equity_svg(eq, folds)
+    if svg:
+        svg += _equity_svg(eq, folds, mobile=True)
     out = ['<figure class="fig"><figcaption><b>Walk-forward-Equity (nur Out-of-sample-Abschnitte)</b></figcaption>']
     if svg:
         out.append('<div class="cw">%s</div>' % svg)
@@ -682,6 +708,23 @@ def _split_html(sp: Any) -> str:
     return bar + _dl(items)
 
 
+def _final(idea: Dict[str, Any], cls: str, short: str) -> str:
+    """Endurteil: Ampeltext als Ueberschrift, Grund (und Rohcode nur falls nicht schon enthalten) darunter."""
+    raw = str(idea.get("verdict") or "")
+    reason = str(idea.get("reason") or "")
+    if cls in ("ok", "bad") and raw:
+        head = raw[:1].upper() + raw[1:]
+    else:
+        head = short[:1].upper() + short[1:]
+    out = ['<div class="final %s"><div class="fl">Endurteil</div><div class="fv">%s</div>' % (cls, _e(head))]
+    if reason:
+        out.append("<p>%s</p>" % _e(reason))
+    if raw and raw.lower() not in head.lower() and raw not in reason and not (reason and reason in raw):
+        out.append('<p class="raw">Status: %s</p>' % _e(raw))
+    out.append("</div>")
+    return "".join(out)
+
+
 def _idea_section(i: int, idea: Dict[str, Any]) -> str:
     cls, short = _status(idea)
     sym, tpl = idea.get("symbol"), idea.get("template")
@@ -691,7 +734,7 @@ def _idea_section(i: int, idea: Dict[str, Any]) -> str:
     # Idee + Daten
     idea_items = [("Edge (warum es funktionieren könnte)", str(idea.get("edge") or "n/a")),
                   ("Wer verliert (wer zahlt den Gewinn)", str(idea.get("who_loses") or "n/a")),
-                  ("Zielgröße", str(idea.get("objective") or "n/a"))]
+                  ("Zielgröße", _obj(idea.get("objective")) or "n/a")]
     data_items = [("Zeitraum", "%s bis %s" % (_ts(idea.get("data_start")), _ts(idea.get("data_end")))),
                   ("Bars", _num(idea.get("n_bars"))), ("Zeitrahmen", str(idea.get("tf") or "n/a")),
                   ("Quelle", str(idea.get("source") or "n/a")), ("Start", _ts(idea.get("started_utc"))),
@@ -736,7 +779,7 @@ def _idea_section(i: int, idea: Dict[str, Any]) -> str:
         if g is None:
             continue
         if n in (2, 4):
-            h = _hist_block(n, g)
+            h = _hist_block(n, g, idea.get("objective"))
             if h:
                 out.append("<h3>Permutationstest Gate %d</h3>%s" % (n, h))
         if n == 3 or (n == 4 and gm.get(3) is None):
@@ -746,8 +789,7 @@ def _idea_section(i: int, idea: Dict[str, Any]) -> str:
     notes = [x for x in _list(idea.get("notes")) if x]
     if notes:
         out.append('<h3>Hinweise</h3><ul class="reasons">%s</ul>' % "".join("<li>%s</li>" % _e(x) for x in notes))
-    out.append('<div class="final %s"><div class="fl">Endurteil</div><div class="fv">%s</div><p>%s</p></div>'
-               % (cls, _e(idea.get("verdict") or "n/a"), _e(idea.get("reason") or "")))
+    out.append(_final(idea, cls, short))
     out.append("</section>")
     return "".join(out)
 
@@ -798,7 +840,7 @@ h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.3rem;margin:0}h3{font-size:1.0
 .kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:4px 16px;margin:8px 0}
 .kv div{min-width:0;padding:3px 0;border-bottom:1px dashed var(--line)}
 .kv dt{font-size:.78rem;color:var(--muted)}.kv dd{margin:0;font-weight:600}
-.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin-top:12px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin-top:12px;align-items:start}
 .two h3{margin-top:0}
 .two .kv{grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}.two .kv.one{grid-template-columns:1fr}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:12px 0}
@@ -832,7 +874,8 @@ td.chosen.peak{box-shadow:inset 0 0 0 5px var(--card)}
 .pval{font-weight:700;margin:6px 0}.reason{margin:8px 0 0;font-size:.9rem}
 .fig{margin:8px 0 0;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
 .cw{overflow-x:auto;max-width:100%}
-.chart{display:block;width:100%;height:auto;max-width:900px}
+.chart{display:block;width:100%;height:auto;max-width:900px}.chart.mob{display:none}
+.chart.mob text{font-size:13px}
 .chart text{font:12px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 .chart .tick{fill:var(--muted)}.chart .axtitle{fill:var(--fg);font-weight:600}
 .chart .axis{stroke:var(--muted);stroke-width:1}.chart .grid{stroke:var(--line);stroke-width:1}
@@ -854,7 +897,7 @@ td.chosen.peak{box-shadow:inset 0 0 0 5px var(--card)}
 .final.warn{border-color:var(--warn);background:var(--warn-bg)}
 .final .fl{font-size:.8rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
 .final .fv{font-size:1.5rem;font-weight:800}.final.ok .fv{color:var(--ok)}.final.bad .fv{color:var(--bad)}.final.warn .fv{color:var(--warn)}
-.final p{margin:6px 0 0}
+.final p{margin:6px 0 0}.final .raw{font-size:.82rem;color:var(--muted)}
 .ih{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px}
 .reasons{margin:6px 0;padding-left:20px}
 details{margin-top:8px}summary{cursor:pointer;color:var(--accent)}
@@ -864,7 +907,7 @@ footer .two{margin-top:8px}footer ul{margin:4px 0 0;padding-left:20px}
 footer .nfr{font-weight:700;margin-top:12px}
 @media (max-width:700px){.gates{grid-template-columns:1fr}}
 @media (max-width:520px){body{font-size:14px}.wrap{padding:14px 10px 30px}.idea{padding:12px}h1{font-size:1.35rem}
-.chart text{font-size:19px}.chart .mid{display:none}table.data td.reason{min-width:170px}table.ov td{white-space:normal}}
+.chart.desk{display:none}.chart.mob{display:block}table.data td.reason{min-width:170px}table.ov td{white-space:normal}}
 """
 
 
@@ -903,7 +946,8 @@ def render_dashboard(run: Optional[Dict[str, Any]], ideas: Optional[List[Dict[st
             ("Zeitrahmen", str(run.get("tf") or "n/a")), ("Quelle", str(run.get("source") or "n/a")),
             ("Version", str(run.get("version") or "n/a"))]
     o.append(_dl(head))
-    short = [(label, _value_text(_setting(settings, key))) for key, label in SETTINGS_SHORT]
+    short = [(label, _obj(v) if key == "objective" and isinstance(v, str) else _value_text(v))
+             for key, label, v in ((k, lb, _setting(settings, k)) for k, lb in SETTINGS_SHORT)]
     o.append('<div class="box"><h3 style="margin-top:0">Einstellungen (kurz)</h3>%s' % _dl(short))
     flat = _flatten(settings)
     if flat:

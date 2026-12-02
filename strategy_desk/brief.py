@@ -230,7 +230,7 @@ def _survivor_lines(idea: Dict[str, Any], k: int) -> List[str]:
         % (_params(g3.get("chosen_params") if g3 else None), _params(g1.get("chosen_params") if g1 else None)),
         "- p-Werte: Gate 2 %s; Gate 4 %s" % (_p(g2.get("p_value") if g2 else None, g2.get("alpha") if g2 else None),
                                            _p(g4.get("p_value") if g4 else None, g4.get("alpha") if g4 else None)),
-        "- Walk-forward: PF %s, Sharpe %s, Gesamtreturn %s, profitable Folds %s, OOS %s Tage"
+        "- Walk-forward: PF %s, Sharpe %s, Gesamtrendite %s, profitable Folds %s, OOS %s Tage"
         % (_num(m3.get("pf")), _num(m3.get("sharpe")), _pct(m3.get("total_return")), folds,
            _num(m3.get("oos_days"), "%.0f")),
     ]

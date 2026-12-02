@@ -218,9 +218,11 @@ def test_all_gates_visible_per_idea():
 
 def test_histograms_with_real_value_marked():
     doc = render_dashboard(make_run(), [make_idea()])
-    assert doc.count('class="real-line"') == 2  # Gate 2 und Gate 4
-    assert doc.count("echter Wert 0.93") == 2
-    m = re.findall(r"<svg[^>]*aria-label=\"Histogramm[^\"]*\".*?</svg>", doc, flags=re.S)
+    # Gate 2 und Gate 4, je Desktop- und Handy-Variante
+    assert doc.count('class="real-line"') == 4
+    assert doc.count("echter Wert 0.93") == 4
+    assert len(re.findall(r'<svg class="chart mob"[^>]*aria-label="Histogramm', doc)) == 2
+    m = re.findall(r"<svg class=\"chart desk\"[^>]*aria-label=\"Histogramm[^\"]*\".*?</svg>", doc, flags=re.S)
     assert len(m) == 2
     for svg in m:
         assert 'viewBox="0 0 640 270"' in svg
@@ -243,7 +245,8 @@ def test_histogram_real_outside_and_degenerate():
 
 def test_equity_svg_with_folds_and_axes():
     doc = render_dashboard(make_run(), [make_idea()])
-    svgs = re.findall(r'<svg[^>]*aria-label="Walk-forward-Equity-Kurve".*?</svg>', doc, flags=re.S)
+    assert len(re.findall(r'<svg class="chart mob"[^>]*aria-label="Walk-forward-Equity-Kurve"', doc)) == 1
+    svgs = re.findall(r'<svg class="chart desk"[^>]*aria-label="Walk-forward-Equity-Kurve".*?</svg>', doc, flags=re.S)
     assert len(svgs) == 1
     svg = svgs[0]
     assert 'class="eq"' in svg and svg.count('class="fold"') == 2
@@ -261,8 +264,14 @@ def test_fold_table_truncated():
 
 def test_heatmap_marks_choice_and_peak():
     doc = render_dashboard(make_run(), [make_idea()])
-    assert doc.count('class="hm chosen"') == 1 and doc.count('class="hm peak"') == 1
-    assert "Wahl (Mitte des Plateaus" in doc and "rohe Spitze" in doc
+    # Wahl in Roh- und geglaetteter Tabelle markiert, Spitze nur in der Rohtabelle
+    assert doc.count('class="hm chosen"') == 2 and doc.count('class="hm peak"') == 1
+    assert "Wahl (Mitte des geglätteten Plateaus)" in doc and "rohe Spitze" in doc
+    assert "<summary>Geglättete Werte (Grundlage der Wahl)</summary>" in doc
+    assert "liegt hier am Gitterrand" not in doc
+    idea = make_idea()
+    idea["gates"][0]["sweep"]["at_border"] = True
+    assert "liegt hier am Gitterrand; das echte Plateau kann außerhalb des Gitters liegen" in render_dashboard(make_run(), [idea])
     # 2D: Zeilen lookback, Spalten mult; Wahl = Zeile 20, Spalte 2.0 (Wert 0.9)
     assert re.search(r'<td class="hm chosen"[^>]*>0\.9<span', doc)
     assert re.search(r'<td class="hm peak"[^>]*>1\.6<span', doc)
@@ -294,7 +303,7 @@ def test_heatmap_1d_and_3d():
     sw.update(axes={"a": [1, 2], "b": [3, 4], "c": [5, 6]}, shape=[2, 2, 2], metric_grid=list(range(8)),
               pf_grid=[1] * 8, smoothed=[0] * 8, chosen_idx=5, peak_idx=7, chosen_params={"a": 2, "b": 3, "c": 6})
     h = dashboard._sweep_html(sw)
-    assert 'class="heat list"' in h and h.count("<tr>") == 9
+    assert 'class="heat list"' in h and h.count("<tr>") == 18  # roh + geglaettet
     parse(h)
     sw["shape"] = [3, 3]
     assert "Kein auswertbares" in dashboard._sweep_html(sw)
@@ -375,3 +384,20 @@ def test_number_formatting():
     assert dashboard._format_p(0.00999, 0.01) == "0.00999"
     assert dashboard._ts("2026-12-02T03:15:00Z") == "2026-12-02 03:15 UTC"
     assert dashboard._ts("2026-01-01T00:00:00+00:00") == "2026-01-01"
+
+
+def test_review_texts():
+    doc = render_dashboard(make_run(), [make_idea(), idea_insufficient(), idea_error()])
+    fv = re.findall(r'<div class="fv">([^<]*)</div>', doc)
+    assert fv == ["Bestanden (alle 4 Gates)", "Zu wenig Daten", "Fehler"]
+    assert "Status: fehler" not in doc and doc.count("Status: insufficient_data") == 1
+    assert "Sharpe-Quote (sharpe) der Permutationen" in doc
+    assert "<dt>Zielgröße</dt><dd>Sharpe-Quote (sharpe)</dd>" in doc
+    assert "<dt>Parameter (letzte Fold)</dt>" in doc
+    folds = re.search(r'<table class="data folds">.*?</table>', doc, flags=re.S).group(0)
+    assert re.findall(r"<tr><td>(\d+)</td>", folds) == ["1", "2", "3"]
+    # Achsentitel faellt auf idea["objective"] zurueck
+    idea = make_idea()
+    idea["objective"] = "pf"
+    del idea["gates"][1]["metrics"]["objective"]
+    assert "Profit-Faktor (pf) der Permutationen" in render_dashboard(make_run(), [idea])
