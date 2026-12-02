@@ -1,7 +1,9 @@
-"""Gate 1 (In-sample excellence) und Gate 2 (Permutationstest) - SPEC §6.
+"""Gate 1 (In-sample excellence), Gate 2 (Permutationstest), Gate 4 (Walk-forward-
+Permutation) und die Gesamtkette Gate 1 -> 4 - SPEC §6.
 
-Beide Gates laufen AUSSCHLIESSLICH auf dem Entwicklungsfenster (Dev-Bars aus
-split.dev_bars); der Walk-forward-Bereich ist fuer dieses Modul unsichtbar.
+Gate 1 + 2 laufen AUSSCHLIESSLICH auf dem Entwicklungsfenster (Dev-Bars aus
+split.dev_bars); der Walk-forward-Bereich ist fuer sie unsichtbar. Gate 3 (Modul
+walkforward) und Gate 4 laufen auf der vollen Serie (Abschnitt "Gate 4" unten).
 
 Zentrale Kette (identisch fuer echte Daten und jede Permutation):
 
@@ -38,6 +40,32 @@ bestanden bei p < g2_alpha.
   storniert). Worker ignorieren SIGINT, Strg+C behandelt allein der Hauptprozess.
 - Fortschritt: ASCII-Zeile auf stderr je Block mit Restzeit-Schaetzung (abschaltbar
   mit progress=False) oder eigener Callback progress(i_done, n, elapsed_s).
+
+Gate 4 (Walk-forward-Permutation, Vertrag Phase 4b):
+
+- D = split.dev_end (erster Walk-forward-Bar). Permutation i: permute.permute_bars(full,
+  start=D, seed=permute.perm_seed(cfg.gates.seed4, i)) -> Bars < D bitgenau echt, nur der
+  Walk-forward-Bereich wird permutiert. Auf JEDER Version laeuft der komplette
+  Walk-forward (walkforward.walkforward_value: gleiche Folds, gleiches Gitter, gleiches
+  Ziel, gleiche Plateau-Wahl, Returns-Matrix je Permutation neu). Zielwert = metrics.metric
+  der zusammengesetzten OOS-Returns. real = derselbe Wert auf den echten Daten (aus Gate 3,
+  WFResult.value, oder hier mit walkforward.run_walkforward berechnet).
+- p = (1 + #{perm >= real}) / (1 + n), n = cfg.perm4 (SPEC: >= 200; kleiner erlaubt, dann
+  config.spec_warnings_g4). alpha = gates.g4_alpha_short, wenn die OOS-Spanne
+  (T[e_last - 1] - T[D] + 1 Bar, Folds aus walkforward.fold_bounds, verworfene letzte Fold
+  zaehlt nicht) < gates.g4_long_oos_days Tage ist, sonst gates.g4_alpha_long
+  (Grenzfall genau 730 Tage -> alpha_long).
+- Unbestehbar-Pruefung vorab (1 / (1 + n) >= alpha -> durchgefallen, keine Rechnung),
+  frueher Abbruch blockweise (chunk_size) und Parallelisierung exakt wie Gate 2 (dieselbe
+  Blockschleife, dieselben Bloecke, spawn-Pool) -> fuer jedes workers bitgleich.
+  Worker-Zustand: volles DataFrame, symbol, tf, source, D, Template-Referenz, Config
+  (alles picklebar), Worker-Funktion _wf_perm_value auf Modulebene.
+- Fortschritt wie Gate 2 mit dem Praefix "Gate 4:" (Gate 4 ist langsam: Restzeit-
+  Schaetzung, damit man es vor dem Schlafen starten kann).
+
+run_gates: Gate 1 -> Gate 2 (auf dev_bars) -> Gate 3 -> Gate 4 (auf der vollen Serie),
+Abbruch beim ersten Durchfall. walkforward wird nur lazy (in Funktionen) importiert,
+weil walkforward selbst GateResult aus diesem Modul importiert.
 """
 from __future__ import annotations
 
@@ -52,8 +80,11 @@ from functools import partial
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+import pandas as pd
 
+from . import config as _config
 from . import engine, metrics, permute, sweep
+from . import split as _split
 from .config import EngineConfig, GateConfig, SweepConfig
 from .data import Bars
 from .sweep import SweepResult, _fmt_pair, _resolve_template
@@ -65,11 +96,16 @@ __all__ = [
     "gate1",
     "gate2",
     "run_gates_1_2",
+    "gate4",
+    "run_gates",
+    "oos_span_days",
+    "g4_alpha",
     "G2_PERM_START",
 ]
 
 G1_NAME = "In-sample excellence"
 G2_NAME = "Permutationstest"
+G4_NAME = "WF-Permutation"
 G2_PERM_START = 1   # SPEC §6: Gate 2 permutiert ab Bar 1 (Bar 0 bleibt als Anker)
 _WIN_MAX_WORKERS = 61  # Grenze von ProcessPoolExecutor unter Windows
 
@@ -311,13 +347,18 @@ class _PermState:
 _WORKER_STATE: Optional[_PermState] = None
 
 
-def _init_worker(*initargs: Any) -> None:
-    """Initializer der Worker-Prozesse: Zustand bauen, SIGINT ignorieren (Strg+C nur im Hauptprozess)."""
-    global _WORKER_STATE
+def _ignore_sigint() -> None:
+    """Worker ignorieren SIGINT (Strg+C behandelt allein der Hauptprozess)."""
     try:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
     except (ValueError, OSError, AttributeError):  # pragma: no cover - exotische Plattformen
         pass
+
+
+def _init_worker(*initargs: Any) -> None:
+    """Initializer der Worker-Prozesse: Zustand bauen, SIGINT ignorieren (Strg+C nur im Hauptprozess)."""
+    global _WORKER_STATE
+    _ignore_sigint()
     _WORKER_STATE = _PermState(*initargs)
 
 
@@ -363,28 +404,37 @@ def _fmt_duration(s: float, decimals: int = 0) -> str:
 
 
 class _StderrProgress:
-    """Standard-Fortschritt: eine ASCII-Zeile je Block auf stderr mit Restzeit-Schaetzung."""
+    """Standard-Fortschritt: eine ASCII-Zeile je Block auf stderr mit Restzeit-Schaetzung.
 
-    def __init__(self, label: str):
+    Format: "<gate>: 150/1000 Permutationen (<label>), 12.3 s, Rest ca. 70 s"
+    (gate = "Gate 2" bzw. "Gate 4", label = Template-Name). Restzeit = bisherige Zeit je
+    Permutation mal verbleibende Permutationen.
+    """
+
+    def __init__(self, label: str, gate: str = "Gate 2"):
         self.label = label
+        self.gate = gate
 
     def __call__(self, done: int, n: int, elapsed: float) -> None:
         rest = elapsed / done * (n - done) if done > 0 else 0.0
-        line = "Gate 2: %d/%d Permutationen (%s), %s, Rest ca. %s" % (
-            done, n, self.label, _fmt_duration(elapsed, 1), _fmt_duration(rest))
+        line = "%s: %d/%d Permutationen (%s), %s, Rest ca. %s" % (
+            self.gate, done, n, self.label, _fmt_duration(elapsed, 1), _fmt_duration(rest))
         stream = sys.stderr
         stream.write(line.encode("ascii", "replace").decode("ascii") + "\n")
         stream.flush()
 
 
-def _progress_fn(progress: ProgressArg, label: str) -> Optional[Callable[[int, int, float], Any]]:
+def _progress_fn(
+    progress: ProgressArg, label: str, gate: str = "Gate 2"
+) -> Optional[Callable[[int, int, float], Any]]:
+    """None/True -> _StderrProgress(label, gate), False -> None, Callback -> unveraendert."""
     if progress is None or progress is True:
-        return _StderrProgress(label)
+        return _StderrProgress(label, gate)
     if progress is False:
         return None
     if callable(progress):
         return progress
-    raise ValueError("Gate 2: progress muss None, True, False oder aufrufbar sein, nicht %r" % (progress,))
+    raise ValueError("%s: progress muss None, True, False oder aufrufbar sein, nicht %r" % (gate, progress))
 
 
 # ---------------------------------------------------------------------------
@@ -399,11 +449,14 @@ def _block_loop(
     alpha: float,
     progress_fn: Optional[Callable[[int, int, float], Any]],
     t0: float,
+    what: str = "Gate 2",
 ) -> Tuple[np.ndarray, int, int, bool]:
     """Permutationen blockweise in Index-Reihenfolge; Rueckgabe (Werte, erledigt, Treffer, abgebrochen).
 
+    Seeds des Blocks [b0, b1): permute.perm_seed(base_seed, i) fuer i in [b0, b1).
     Nach jedem Block: Treffer = #{perm >= real} (wie metrics.p_value, Gleichstand zaehlt);
     ist (1 + Treffer) / (1 + n) >= alpha und noch nicht alles gerechnet -> Abbruch.
+    Gemeinsam fuer Gate 2 und Gate 4 (what = Gate-Name fuer Fehlermeldungen).
     """
     values = np.empty(n, dtype=np.float64)
     done = 0
@@ -413,7 +466,7 @@ def _block_loop(
         seeds = [permute.perm_seed(base_seed, i) for i in range(b0, b1)]
         vals = map_fn(seeds)
         if len(vals) != b1 - b0:  # pragma: no cover - Schutz gegen kaputte map-Implementierung
-            raise RuntimeError("Gate 2: %d Ergebnisse fuer %d Permutationen" % (len(vals), b1 - b0))
+            raise RuntimeError("%s: %d Ergebnisse fuer %d Permutationen" % (what, len(vals), b1 - b0))
         values[b0:b1] = vals
         done = b1
         hits = int(np.count_nonzero(values[:done] >= real))
@@ -434,6 +487,56 @@ def _effective_workers(workers: int, n: int, chunk: int) -> int:
     return max(1, eff)
 
 
+def _template_ref(tpl: Any) -> Any:
+    """Picklebare Template-Referenz fuer Worker: registrierte Templates per Name (Worker
+    holen es aus der Registry), sonst das Objekt selbst (muss dann picklebar sein, z. B.
+    auf Modulebene definiert)."""
+    from . import strategies  # lazy (Paket importiert engine/indicators)
+
+    return tpl.name if strategies.REGISTRY.get(tpl.name) is tpl else tpl
+
+
+def _run_blocks(
+    state_cls: Callable[..., Any],
+    map_local: Callable[[Any, Sequence[int]], List[float]],
+    initializer: Callable[..., None],
+    map_pool: Callable[[ProcessPoolExecutor, Sequence[int]], List[float]],
+    initargs: tuple,
+    n: int,
+    base_seed: int,
+    chunk: int,
+    workers: int,
+    real: float,
+    alpha: float,
+    progress_fn: Optional[Callable[[int, int, float], Any]],
+    what: str = "Gate 2",
+) -> Tuple[np.ndarray, int, int, bool]:
+    """Blockschleife ohne Pool (effektiv 1 Prozess) oder mit spawn-Pool - fuer Gate 2 und 4.
+
+    workers == 1: state = state_cls(*initargs) im eigenen Prozess, Werte ueber
+    map_local(state, seeds). Sonst: ProcessPoolExecutor (spawn) mit initializer(*initargs)
+    je Worker, Werte ueber map_pool(pool, seeds) (pool.map haelt die Reihenfolge ein).
+    Beide Wege rechnen je Seed dieselbe Funktion -> bitgleiche Ergebnisse.
+    """
+    eff = _effective_workers(workers, n, chunk)
+    t0 = time.perf_counter()
+    if eff <= 1:
+        state = state_cls(*initargs)
+        return _block_loop(partial(map_local, state), n, base_seed, chunk, real, alpha, progress_fn, t0,
+                           what)
+    ctx = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(
+        max_workers=eff, mp_context=ctx, initializer=initializer, initargs=initargs
+    ) as pool:
+        try:
+            return _block_loop(partial(map_pool, pool), n, base_seed, chunk, real, alpha, progress_fn, t0,
+                               what)
+        except BaseException:
+            # Fehler, Strg+C oder Abbruch im Callback: offene Auftraege stornieren, Worker beenden
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise
+
+
 def _run_permutations(
     dev: Any,
     tpl: Any,
@@ -449,29 +552,11 @@ def _run_permutations(
     alpha: float,
     progress_fn: Optional[Callable[[int, int, float], Any]],
 ) -> Tuple[np.ndarray, int, int, bool]:
-    """Fuehrt die Blockschleife ohne Pool (workers == 1) oder mit spawn-Pool aus."""
-    from . import strategies  # lazy (Paket importiert engine/indicators)
-
-    # registrierte Templates per Name (picklebar, Worker holen es aus der Registry),
-    # sonst das Objekt selbst (muss dann picklebar sein, z. B. auf Modulebene definiert)
-    template_ref: Any = tpl.name if strategies.REGISTRY.get(tpl.name) is tpl else tpl
-    initargs = (dev.df, dev.symbol, dev.tf, dev.source, template_ref, engine_cfg, sweep_cfg,
+    """Gate 2: Blockschleife ohne Pool (workers == 1) oder mit spawn-Pool."""
+    initargs = (dev.df, dev.symbol, dev.tf, dev.source, _template_ref(tpl), engine_cfg, sweep_cfg,
                 objective, float(bpy))
-    eff = _effective_workers(workers, n, chunk)
-    t0 = time.perf_counter()
-    if eff <= 1:
-        state = _PermState(*initargs)
-        return _block_loop(partial(_map_local, state), n, base_seed, chunk, real, alpha, progress_fn, t0)
-    ctx = multiprocessing.get_context("spawn")
-    with ProcessPoolExecutor(
-        max_workers=eff, mp_context=ctx, initializer=_init_worker, initargs=initargs
-    ) as pool:
-        try:
-            return _block_loop(partial(_map_pool, pool), n, base_seed, chunk, real, alpha, progress_fn, t0)
-        except BaseException:
-            # Fehler, Strg+C oder Abbruch im Callback: offene Auftraege stornieren, Worker beenden
-            pool.shutdown(wait=True, cancel_futures=True)
-            raise
+    return _run_blocks(_PermState, _map_local, _init_worker, _map_pool, initargs, n, base_seed, chunk,
+                       workers, real, alpha, progress_fn, "Gate 2")
 
 
 # ---------------------------------------------------------------------------
@@ -625,4 +710,296 @@ def run_gates_1_2(dev: Any, template: Any, cfg: Any, progress: ProgressArg = Non
     g2 = gate2(dev, tpl, cfg, real_value=g1.sweep.value_at, progress=progress)
     g2.chosen_params = dict(g1.chosen_params)
     results.append(g2)
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Gate 4: Worker (Modulebene, spawn-sicher)
+# ---------------------------------------------------------------------------
+from .config import SPEC_ALPHA_G4, SPEC_PERM4, spec_warnings_g4  # noqa: E402,F401  (Re-Export)
+
+_DAY = pd.Timedelta(days=1)
+
+
+class _WFPermState:
+    """Alles, was eine Gate-4-Permutation braucht (je Prozess einmal gebaut).
+
+    Aus picklebaren Daten: volles DataFrame (alle Bars), symbol, tf, source, D (erster
+    Walk-forward-Bar), Template-Referenz (Name oder picklebares Objekt) und die
+    Gesamt-Config (Dataclasses). Bei workers == 1 lokal mit denselben Argumenten gebaut.
+    """
+
+    __slots__ = ("full", "D", "template", "cfg")
+
+    def __init__(self, df: Any, symbol: str, tf: str, source: str, D: int, template_ref: Any, cfg: Any):
+        self.full = Bars(df, symbol, tf, source, meta={"role": "full"})
+        self.D = int(D)
+        self.template = _resolve_template(template_ref)
+        self.cfg = cfg
+
+
+_WF_WORKER_STATE: Optional[_WFPermState] = None
+
+
+def _init_wf_worker(*initargs: Any) -> None:
+    """Initializer der Gate-4-Worker: Zustand bauen, SIGINT ignorieren."""
+    global _WF_WORKER_STATE
+    _ignore_sigint()
+    _WF_WORKER_STATE = _WFPermState(*initargs)
+
+
+def _wf_perm_value_with(state: _WFPermState, seed: int) -> float:
+    """Zielwert des KOMPLETTEN Walk-forwards auf EINER Permutation des WF-Bereichs.
+
+    permute_bars ab D (Bars < D bitgenau echt), dann walkforward.walkforward_value mit
+    denselben Folds, demselben Gitter, demselben Ziel und derselben Plateau-Wahl wie auf
+    den echten Daten (Returns-Matrix neu auf der permutierten Serie).
+    """
+    from . import walkforward  # lazy: walkforward importiert gates
+
+    perm = permute.permute_bars(state.full, state.D, seed)  # neues Bars-Objekt, eigener Cache
+    return float(walkforward.walkforward_value(perm, state.D, state.template, state.cfg))
+
+
+def _wf_perm_value(seed: int) -> float:
+    """Worker-Funktion fuer den Gate-4-Pool (Zustand aus _init_wf_worker)."""
+    if _WF_WORKER_STATE is None:
+        raise RuntimeError("Gate 4: Worker nicht initialisiert (_init_wf_worker fehlt)")
+    return _wf_perm_value_with(_WF_WORKER_STATE, seed)
+
+
+def _map_local_wf(state: _WFPermState, seeds: Sequence[int]) -> List[float]:
+    return [_wf_perm_value_with(state, s) for s in seeds]
+
+
+def _map_pool_wf(pool: ProcessPoolExecutor, seeds: Sequence[int]) -> List[float]:
+    return list(pool.map(_wf_perm_value, seeds))
+
+
+# ---------------------------------------------------------------------------
+# Gate 4: Hilfen
+# ---------------------------------------------------------------------------
+def _check_split(full: Any, split: Any) -> int:
+    """D = split.dev_end, nachdem geprueft ist, dass der Split zu den vollen Bars passt.
+
+    Gleiche Pruefung wie split.dev_bars (Laenge, Zeit der letzten Dev-Bar und der ersten
+    WF-Bar); passt er nicht -> ValueError (anderer Datensatz?).
+    """
+    n = len(full)
+    D = int(split.dev_end)
+    if int(split.n_total) != n or not (1 <= D < n):
+        raise ValueError("Gate 4: Split (n_total=%d, dev_end=%d) passt nicht zu den Bars (n=%d)"
+                         % (int(split.n_total), D, n))
+    times = pd.DatetimeIndex(full.df.index)
+    if times[0] != split.dev_start_time or times[D - 1] != split.dev_end_time \
+            or times[D] != split.wf_start_time:
+        raise ValueError("Gate 4: Split passt nicht zu den Zeiten der Bars (anderer Datensatz?)")
+    return D
+
+
+def oos_span_days(full: Any, D: int, cfg: Any) -> float:
+    """OOS-Spanne des Walk-forwards in Tagen: (T[e_last - 1] - T[D] + 1 Bar) / 1 Tag.
+
+    Folds aus walkforward.fold_bounds (gleiche Einstellungen wie Gate 3: cfg.train_days,
+    gates.wf_step_days, gates.wf_last_fold_min_frac); eine verworfene letzte Fold zaehlt
+    nicht. Reine Funktion des Zeitindex (keine Preise), daher fuer echte Daten und alle
+    Permutationen gleich. Kein Fold moeglich -> InsufficientData (aus fold_bounds).
+    """
+    from . import walkforward  # lazy
+
+    times = pd.DatetimeIndex(full.df.index)
+    folds, _dropped = walkforward.fold_bounds(
+        times, int(D), cfg.train_days, cfg.gates.wf_step_days, cfg.gates.wf_last_fold_min_frac,
+        _config.tf_hours(full.tf))
+    if not folds:  # pragma: no cover - fold_bounds wirft dann selbst InsufficientData
+        raise _split.InsufficientData("Gate 4: kein Walk-forward-Fold moeglich")
+    b0, e_last = int(folds[0][1]), int(folds[-1][2])
+    if b0 != int(D):
+        raise ValueError("Gate 4: erste Fold beginnt bei %d statt bei D=%d" % (b0, int(D)))
+    bar = pd.Timedelta(milliseconds=_config.tf_ms(full.tf))
+    return float((times[e_last - 1] - times[b0] + bar) / _DAY)
+
+
+def g4_alpha(oos_days: float, gate_cfg: GateConfig) -> float:
+    """alpha von Gate 4: g4_alpha_short bei OOS < g4_long_oos_days Tagen, sonst g4_alpha_long."""
+    return float(gate_cfg.g4_alpha_short) if float(oos_days) < float(gate_cfg.g4_long_oos_days) \
+        else float(gate_cfg.g4_alpha_long)
+
+
+def _oos_text(oos_days: float, long_days: float) -> str:
+    """'OOS 540.0 Tage < 730.0' bzw. '>=' (Zahlen runden nie auf denselben Text)."""
+    a, b = _fmt_pair(float(oos_days), float(long_days), "1")
+    return "OOS %s Tage %s %s" % (a, "<" if float(oos_days) < float(long_days) else ">=", b)
+
+
+# ---------------------------------------------------------------------------
+# Gate 4
+# ---------------------------------------------------------------------------
+def gate4(
+    full: Any,
+    split: Any,
+    template: Any,
+    cfg: Any,
+    real_value: Optional[float] = None,
+    progress: ProgressArg = None,
+) -> GateResult:
+    """Gate 4 - Walk-forward-Permutation auf der vollen Serie (SPEC §6, Vertrag Phase 4b).
+
+    full: ALLE Bars (Entwicklungsfenster + Walk-forward-Bereich), split: split.Split zu
+    diesen Bars (D = split.dev_end), template: Template-Objekt oder Name, cfg:
+    Gesamt-Config (perm4, workers, train_days, gates.seed4/chunk_size/g4_*/wf_*, engine
+    inkl. objective, sweep). real_value: Walk-forward-Zielwert der echten Daten (aus
+    Gate 3: WFResult.value); None -> mit walkforward.run_walkforward berechnet (dann auch
+    wf und chosen_params = Params der letzten Fold gesetzt). progress wie gate2 (Praefix
+    "Gate 4:"). Verfahren: Modul-Docstring.
+    metrics: real, p_value, alpha, oos_days, n_perm, n_perm_done, hits, perm_mean,
+    perm_std (ddof=1), perm_max, min_p, objective, long_oos_days.
+    """
+    t0 = time.perf_counter()
+    gcfg, ecfg, scfg, objective = _config_parts(cfg)
+    tpl = _resolve_template(template)
+    n = int(cfg.perm4)
+    workers = int(cfg.workers)
+    chunk = int(gcfg.chunk_size)
+    if n < 1:
+        raise ValueError("Gate 4: perm4 muss >= 1 sein, nicht %d" % n)
+    if workers < 1:
+        raise ValueError("Gate 4: workers muss >= 1 sein, nicht %d" % workers)
+    if chunk < 1:
+        raise ValueError("Gate 4: gates.chunk_size muss >= 1 sein, nicht %d" % chunk)
+    for name in ("g4_alpha_short", "g4_alpha_long"):
+        a = _finite(getattr(gcfg, name), "gates." + name)
+        if not 0.0 < a < 1.0:
+            raise ValueError("Gate 4: gates.%s muss in (0, 1) liegen, nicht %r" % (name, a))
+    long_days = _finite(gcfg.g4_long_oos_days, "gates.g4_long_oos_days")
+    if long_days <= 0:
+        raise ValueError("Gate 4: gates.g4_long_oos_days muss > 0 sein, nicht %r" % long_days)
+    seed4 = int(gcfg.seed4)
+    real_given = None if real_value is None else _finite(real_value, "Gate 4: real_value")
+
+    D = _check_split(full, split)
+    oos_days = oos_span_days(full, D, cfg)  # nur Zeitindex, keine Rechnung auf Preisen
+    alpha = g4_alpha(oos_days, gcfg)
+    oos_txt = _oos_text(oos_days, long_days)
+    min_p = 1.0 / (1.0 + n)  # gleiche Formel wie metrics.p_value mit 0 Treffern
+    base_metrics: Dict[str, Any] = {
+        "real": real_given,
+        "p_value": None,
+        "alpha": alpha,
+        "oos_days": oos_days,
+        "n_perm": n,
+        "n_perm_done": 0,
+        "hits": None,
+        "perm_mean": None,
+        "perm_std": None,
+        "perm_max": None,
+        "min_p": min_p,
+        "objective": objective,
+        "long_oos_days": long_days,
+    }
+
+    # Unbestehbar-Pruefung vorab (keine Permutation, kein Walk-forward)
+    if min_p >= alpha:
+        return GateResult(
+            gate=4,
+            name=G4_NAME,
+            passed=False,
+            reason="Gate 4 mit n=%d Permutationen nicht bestehbar (min. p = %s >= alpha %g, %s; "
+                   "mindestens %d Permutationen noetig)" % (n, _fmt_p(min_p), alpha, oos_txt, _min_perms(alpha)),
+            metrics=base_metrics,
+            n_perm=n,
+            seconds=time.perf_counter() - t0,
+        )
+
+    wf_real = None
+    if real_given is None:
+        from . import walkforward  # lazy
+
+        wf_real = walkforward.run_walkforward(full, D, tpl, cfg)
+        real = _finite(wf_real.value, "Gate 4: Walk-forward-Wert der echten Daten")
+    else:
+        real = real_given
+
+    initargs = (full.df, full.symbol, full.tf, full.source, D, _template_ref(tpl), cfg)
+    values, done, hits, early = _run_blocks(
+        _WFPermState, _map_local_wf, _init_wf_worker, _map_pool_wf, initargs, n, seed4, chunk, workers,
+        real, alpha, _progress_fn(progress, tpl.name, "Gate 4"), "Gate 4",
+    )
+    if early:
+        p = (1.0 + hits) / (1.0 + n)  # untere Schranke des endgueltigen p
+        passed = False
+        reason = ("p >= %s nach %d von %d Permutationen - nicht mehr bestehbar (alpha %g, %s; %d "
+                  "Permutationen >= realer WF-Wert %.4f)" % (_fmt_p(p, alpha), done, n, alpha, oos_txt, hits, real))
+    else:
+        p = metrics.p_value(real, values)
+        passed = bool(p < alpha)
+        if passed:
+            reason = ""
+        else:
+            reason = ("p = %s >= alpha %g (%s; %d von %d Permutationen >= realer WF-Wert %.4f)"
+                      % (_fmt_p(p, alpha), alpha, oos_txt, hits, n, real))
+    m = dict(base_metrics)
+    m.update({
+        "real": real,
+        "p_value": p,
+        "n_perm_done": done,
+        "hits": hits,
+        "perm_mean": float(np.mean(values)),
+        "perm_std": float(np.std(values, ddof=1)) if done >= 2 else 0.0,
+        "perm_max": float(np.max(values)),
+    })
+    chosen = None
+    if wf_real is not None and getattr(wf_real, "folds", None):
+        chosen = dict(wf_real.folds[-1].params)
+    return GateResult(
+        gate=4,
+        name=G4_NAME,
+        passed=passed,
+        reason=reason,
+        metrics=m,
+        p_value=p,
+        perm_values=values,
+        n_perm=n,
+        n_perm_done=done,
+        early_stopped=early,
+        chosen_params=chosen,
+        seconds=time.perf_counter() - t0,
+        wf=wf_real,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Gesamtkette Gate 1 -> 4
+# ---------------------------------------------------------------------------
+def run_gates(full: Any, split: Any, template: Any, cfg: Any, progress: ProgressArg = None) -> List[GateResult]:
+    """Alle 4 Gates in fester Reihenfolge, Abbruch beim ersten Durchfall (SPEC §6).
+
+    full: alle Bars, split: split.split_dev_wf(full, ...). Gate 1 + 2 laufen auf
+    dev = split.dev_bars(full, split) (Walk-forward-Bereich unsichtbar, identisch zu
+    run_gates_1_2), Gate 3 (walkforward.gate3) und Gate 4 auf der vollen Serie. Gate 4
+    bekommt den realen Wert aus Gate 3 (GateResult.wf.value), damit echter Wert und
+    Permutationen aus derselben Rechnung stammen; Gate 4 uebernimmt wf und chosen_params
+    von Gate 3. progress geht an Gate 2 und Gate 4. Rueckgabe: Liste der gerechneten
+    Gates (1 bis 4 Eintraege; der letzte ist der erste Durchfall, falls es einen gibt).
+    Ausnahmen (z. B. InsufficientData aus Gate 3, wenn keine Fold moeglich ist, oder
+    Fehler in einem Worker) werden nicht abgefangen, sondern an den Aufrufer
+    (research) weitergereicht.
+    """
+    tpl = _resolve_template(template)
+    dev = _split.dev_bars(full, split)
+    results = run_gates_1_2(dev, tpl, cfg, progress=progress)
+    if len(results) < 2 or not results[-1].passed:
+        return results
+    from . import walkforward  # lazy: walkforward importiert gates
+
+    g3 = walkforward.gate3(full, split, tpl, cfg)
+    results.append(g3)
+    if not g3.passed:
+        return results
+    if g3.wf is None:
+        raise RuntimeError("Gate 3 lieferte kein Walk-forward-Ergebnis (wf fehlt)")
+    g4 = gate4(full, split, tpl, cfg, real_value=g3.wf.value, progress=progress)
+    g4.wf = g3.wf
+    g4.chosen_params = dict(g3.chosen_params) if g3.chosen_params is not None else None
+    results.append(g4)
     return results
