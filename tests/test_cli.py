@@ -99,8 +99,7 @@ def test_placeholder_message_and_exit_code(name, phase, capsys):
 
 def test_placeholder_phases():
     assert "backtest" not in cli.PLACEHOLDERS  # seit Phase 2 umgesetzt
-    assert cli.PLACEHOLDERS["research"].startswith("4a")
-    assert "4b" in cli.PLACEHOLDERS["research"]
+    assert "research" not in cli.PLACEHOLDERS  # seit Phase 4a umgesetzt (Gate 1+2)
     assert cli.PLACEHOLDERS["nightly"] == "6"
     for n in ("paper-tick", "kill", "unkill"):
         assert cli.PLACEHOLDERS[n] == "7a"
@@ -111,8 +110,6 @@ def test_placeholder_phases():
 
 def test_placeholder_flags_exist(capsys):
     assert cli.main(["promote", "--strategy", "ema_x", "--approve"]) == 2
-    assert cli.main(["research", "--symbols", "BTC", "--tf", "4h", "--perm2", "1000",
-                     "--perm4", "200", "--workers", "4"]) == 2
     assert cli.main(["nightly", "--symbols", "BTC", "ETH", "SOL", "--tf", "4h"]) == 2
     assert cli.main(["selftest", "--full"]) == 2
     assert "kommt in Phase" in capsys.readouterr().out
@@ -224,6 +221,190 @@ def test_config_error_clean_exit_1(capsys):
     cap = capsys.readouterr()
     assert "FEHLER" in cap.err and "--workers" in cap.err
     assert "Traceback" not in cap.err + cap.out
+
+
+# ---------------------------------------------------------------- research (Gate 1+2)
+
+def _fake_gates(fail=()):
+    """Spion fuer strategy_desk.gates: tsmom besteht Gate 1+2, sonst Gate 1 abgelehnt."""
+    mod = types.ModuleType("strategy_desk.gates")
+    mod.calls = []
+
+    def run_gates_1_2(dev, template, cfg, progress=None):
+        mod.calls.append((template.name, len(dev), cfg, progress))
+        if template.name in fail:
+            raise RuntimeError("Template %s kaputt" % template.name)
+        g1 = types.SimpleNamespace(gate=1, passed=template.name == "tsmom",
+                                   reason="" if template.name == "tsmom" else "PF 1.02 < 1.15",
+                                   metrics={"pf": 1.2, "sharpe": 1.1, "n_trades": 50}, chosen_params={"n": 40},
+                                   sweep=None, seconds=0.5)
+        if not g1.passed:
+            return [g1]
+        g2 = types.SimpleNamespace(gate=2, passed=True, reason="", p_value=0.0099, n_perm=100, n_perm_done=100,
+                                   early_stopped=False, metrics={"hits": 0, "real": 1.2}, seconds=3.0)
+        return [g1, g2]
+
+    mod.run_gates_1_2 = run_gates_1_2
+    return mod
+
+
+def _small_research_args(tmp_path, *extra):
+    return ["research", "--source", "synthetic", "--synthetic", "0.5", "--train-days", "365",
+            "--set", "gates.wf_min_days=30", "--root", str(tmp_path)] + list(extra)
+
+
+def test_research_help_examples_and_notes(capsys):
+    assert cli.main(["research", "-h"]) == 0
+    text = capsys.readouterr().out
+    _ascii(text)
+    assert "(Gate 1+2; Gate 3+4 folgen in Phase 4b)" in text and "Phase 4a/4b" not in text
+    assert "python -m strategy_desk research --source synthetic --synthetic 0.5 --perm2 100 --workers 1" in text
+    assert "python -m strategy_desk research --symbols BTC --tf 4h --perm2 1000 --workers 4" in text
+    assert "--perm4 wird akzeptiert, aber erst in Phase 4b (Gate 4) genutzt." in text
+    assert "kommt in Phase" not in text
+    assert "research" not in cli.PLACEHOLDERS
+
+
+def test_research_flags_reach_gates_and_output(monkeypatch, tmp_path, capsys):
+    fake = _fake_gates()
+    _install_fake(monkeypatch, "gates", fake)
+    code = cli.main(_small_research_args(tmp_path, "--perm2", "100", "--perm4", "50", "--workers", "2",
+                                         "--strategy", "tsmom,donchian", "--objective", "sharpe"))
+    cap = capsys.readouterr()
+    assert code == 0, cap.err
+    _ascii(cap.out + cap.err)
+    assert [c[0] for c in fake.calls] == ["tsmom", "donchian"]
+    cfg = fake.calls[0][2]
+    assert (cfg.perm2, cfg.perm4, cfg.workers, cfg.train_days) == (100, 50, 2, 365)
+    assert cfg.engine.objective == "sharpe" and cfg.gates.wf_min_days == 30
+    assert cfg.research.templates == ["tsmom", "donchian"]
+    assert fake.calls[0][1] == 365 * 6  # nur das Entwicklungsfenster
+    assert fake.calls[0][3] is None     # Standard-Fortschritt der Gates (stderr)
+    assert "Hinweis: --perm4 50 wird erst in Phase 4b (Gate 4) genutzt" in cap.out
+    assert "=== Research (Gate 1+2): 1 Symbol(e) x 2 Template(s) ===" in cap.out
+    assert "=== Research BTC | tsmom | Ziel sharpe ===" in cap.out
+    assert "=== Research BTC | donchian | Ziel sharpe ===" in cap.out
+    assert "Hinweis BTC: Synthetische Daten" in cap.out
+    assert "BTC    | tsmom    | bestanden bis Gate 2 |" in cap.out
+    assert "BTC    | donchian | abgelehnt in Gate 1  | PF 1.02 < 1.15" in cap.out
+    assert cap.out.rstrip().endswith("Hinweis: Walk-forward (Gate 3+4) folgt in Phase 4b.")
+    assert "[BTC 1/2] tsmom" in cap.err and "[BTC 2/2] donchian" in cap.err
+    assert "kommt in Phase" not in cap.out
+    assert list((tmp_path / "data").glob("synthetic_BTC_4h.csv"))
+
+
+def test_research_without_perm4_no_hint(monkeypatch, tmp_path, capsys):
+    _install_fake(monkeypatch, "gates", _fake_gates())
+    assert cli.main(_small_research_args(tmp_path, "--strategy", "tsmom")) == 0
+    text = capsys.readouterr().out
+    assert "--perm4" not in text and "nicht bestehbar" not in text
+
+
+def test_research_hint_gate2_not_passable(monkeypatch, tmp_path, capsys):
+    _install_fake(monkeypatch, "gates", _fake_gates())
+    assert cli.main(_small_research_args(tmp_path, "--strategy", "tsmom", "--perm2", "99")) == 0
+    assert "Hinweis: mit --perm2 99 ist Gate 2 nicht bestehbar (kleinstmoegliches p = 0.0100 >= alpha 0.01)." \
+        in capsys.readouterr().out
+
+
+def test_research_insufficient_data_exit_0(monkeypatch, tmp_path, capsys):
+    fake = _fake_gates()
+    _install_fake(monkeypatch, "gates", fake)
+    code = cli.main(["research", "--source", "synthetic", "--synthetic", "0.5", "--set", "data.synthetic_bars=3000",
+                     "--strategy", "tsmom,donchian", "--root", str(tmp_path)])
+    cap = capsys.readouterr()
+    assert code == 0, cap.err
+    assert fake.calls == []
+    assert "Urteil         insufficient_data" in cap.out
+    assert "insufficient_data: Daten umfassen nur 500.0 Tage" in cap.out
+    assert "insufficient_data: 2" in cap.out
+    assert "Hinweis: 2 Kombination(en) mit insufficient_data - mehr Historie laden" in cap.out
+    assert "Traceback" not in cap.err
+
+
+def test_research_unknown_template_exit_1_before_loading(monkeypatch, tmp_path, capsys):
+    fake_data = _fake_data_module()
+    _install_fake(monkeypatch, "data", fake_data)
+    assert cli.main(["research", "--strategy", "tsmom,nope", "--root", str(tmp_path)]) == 1
+    cap = capsys.readouterr()
+    assert "Template 'nope' unbekannt" in cap.err and "tsmom" in cap.err
+    assert fake_data.calls == []
+    assert "Traceback" not in cap.err
+
+
+def test_research_template_error_exit_1(monkeypatch, tmp_path, capsys):
+    fake = _fake_gates(fail=("donchian",))
+    _install_fake(monkeypatch, "gates", fake)
+    code = cli.main(_small_research_args(tmp_path, "--strategy", "donchian,tsmom"))
+    cap = capsys.readouterr()
+    assert code == 1
+    assert [c[0] for c in fake.calls] == ["donchian", "tsmom"]  # weiter nach dem Fehler
+    assert "Urteil         fehler: RuntimeError: Template donchian kaputt" in cap.out
+    assert "BTC    | donchian | fehler" in cap.out and "| bestanden bis Gate 2 |" in cap.out
+    assert "1 Kombination(en) mit Fehler" in cap.err
+    assert "Traceback" not in cap.err
+
+
+def test_research_load_error_partial(monkeypatch, tmp_path, capsys):
+    from strategy_desk.data import Bars, make_synthetic
+
+    mod = types.ModuleType("strategy_desk.data")
+    calls = []
+
+    def load_bars(sym, cfg, **kw):
+        calls.append(sym)
+        if sym == "XXX":
+            raise DataError("keine Daten fuer XXX (URL https://x/y, HTTP-Status 404)")
+        return Bars(make_synthetic("4h", 3000, 1, 0.5), sym, "4h", "synthetic")
+
+    mod.load_bars = load_bars
+    _install_fake(monkeypatch, "data", mod)
+    fake = _fake_gates()
+    _install_fake(monkeypatch, "gates", fake)
+    code = cli.main(["research", "--symbols", "XXX", "BTC", "--train-days", "300", "--set", "gates.wf_min_days=30",
+                     "--strategy", "tsmom", "--root", str(tmp_path)])
+    cap = capsys.readouterr()
+    assert code == 1
+    assert calls == ["XXX", "BTC"] and [c[0] for c in fake.calls] == ["tsmom"]
+    assert "FEHLER XXX" in cap.err and "HTTP-Status 404" in cap.err
+    assert "1 von 2 Symbolen fehlgeschlagen." in cap.err
+    assert "=== Research BTC | tsmom | Ziel pf ===" in cap.out
+    _ascii(cap.out + cap.err)
+
+
+def test_research_real_gates_end_to_end(tmp_path, capsys):
+    pytest.importorskip("strategy_desk.gates")
+    code = cli.main(_small_research_args(tmp_path, "--set", "data.synthetic_bars=2430", "--perm2", "19",
+                                         "--set", "gates.g2_alpha=0.1", "--set", "gates.chunk_size=10",
+                                         "--strategy", "tsmom,ema_cross"))
+    cap = capsys.readouterr()
+    assert code == 0, cap.err
+    _ascii(cap.out + cap.err)
+    assert "=== Research BTC | tsmom | Ziel pf ===" in cap.out and "--- Gate 1:" in cap.out
+    assert "Bestanden bis Gate 2:" in cap.out and "fehler: 0" in cap.out
+    assert "Traceback" not in cap.err
+
+
+def test_research_subprocess_workers_identical(tmp_path):
+    """python -m strategy_desk research mit --workers 1 und 2 (spawn-Pool): gleiche Zahlen."""
+    pytest.importorskip("strategy_desk.gates")
+    outs = []
+    for workers in ("1", "2"):
+        root = tmp_path / ("w" + workers)
+        proc = subprocess.run(
+            [sys.executable, "-m", "strategy_desk"]
+            + _small_research_args(root, "--set", "data.synthetic_bars=2430", "--perm2", "19",
+                                   "--set", "gates.g2_alpha=0.1", "--set", "gates.chunk_size=10",
+                                   "--strategy", "tsmom", "--workers", workers),
+            cwd=str(REPO), capture_output=True, timeout=300,
+        )
+        assert proc.returncode == 0, proc.stderr.decode("ascii", "replace")
+        text = proc.stdout.decode("ascii")
+        assert "--- Gate 2: Permutationstest" in text  # Gate 2 wurde wirklich gerechnet
+        assert b"Gate 2:" in proc.stderr and b"[BTC 1/1] tsmom" in proc.stderr  # Fortschritt auf stderr
+        keep = [ln for ln in text.splitlines() if not ln.startswith(("Laufzeit", "Start (UTC)", "Gate 2   "))]
+        outs.append("\n".join(keep))
+    assert outs[0] == outs[1]
 
 
 # ---------------------------------------------------------------- fetch (gefakt)

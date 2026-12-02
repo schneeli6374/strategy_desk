@@ -38,6 +38,7 @@ import numpy as np
 import pandas as pd
 
 from . import config as _config
+from .data import Bars
 from .net import DataError
 
 __all__ = ["InsufficientData", "Split", "split_dev_wf", "dev_bars", "INSUFFICIENT_PREFIX"]
@@ -177,8 +178,6 @@ def dev_bars(bars: Any, split: Split) -> Any:
     spaetere Aenderungen an den Original-Bars wirken nicht auf das Ergebnis. Passt der
     Split nicht zu den Bars (andere Laenge oder Zeiten) -> ValueError.
     """
-    from .data import Bars  # lazy: data importiert requests-nahe Module
-
     n = len(bars)
     D = int(split.dev_end)
     if split.n_total != n or not (1 <= D < n):
