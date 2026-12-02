@@ -1,8 +1,8 @@
 """Kommandozeile: python -m strategy_desk <befehl> (SPEC §10).
 
-Phase 1 setzt `registry` und `fetch` um, Phase 2 den Lab-`backtest`, Phase 4a
-`research` (Gate 1+2); die uebrigen Befehle sind mit ihren Flags schon angelegt
-und melden, in welcher Phase sie kommen (Exit-Code 2).
+Phase 1 setzt `registry` und `fetch` um, Phase 2 den Lab-`backtest`, Phase 4a/4b
+`research` (Gate 1 -> 4 mit OOS-Nutzungszaehler); die uebrigen Befehle sind mit ihren
+Flags schon angelegt und melden, in welcher Phase sie kommen (Exit-Code 2).
 
 Regeln (SPEC §0): Konsolenausgabe nur ASCII, Fehler als einzeilige Meldung
 ohne Traceback (Exit-Code 1). data.py und registry.py werden erst innerhalb der
@@ -47,10 +47,10 @@ COMMANDS: Dict[str, tuple] = {
         ],
     ),
     "research": (
-        "Ideen durch die Gates schicken (Gate 1+2; Gate 3+4 folgen in Phase 4b)",
+        "Idee durch die 4 Gates schicken",
         [
-            "research --source synthetic --synthetic 0.5 --perm2 100 --workers 1",
-            "research --symbols BTC --tf 4h --perm2 1000 --workers 4",
+            "research --source synthetic --synthetic 0.5 --perm2 100 --perm4 50 --workers 1",
+            "research --symbols BTC --tf 4h --perm2 1000 --perm4 200 --workers 4",
             "research --symbols BTC ETH --strategy tsmom,donchian --objective sharpe",
         ],
     ),
@@ -156,19 +156,27 @@ def _epilog(name: str) -> str:
 # Zusatz-Hinweise in der Hilfe einzelner Befehle (nach den Beispielen)
 COMMAND_NOTES: Dict[str, tuple] = {
     "research": (
-        "Ablauf je Symbol x Template: Datenaufteilung (erste --train-days Tage =",
-        "Entwicklungsfenster, Rest = Walk-forward-Bereich, mind. gates.wf_min_days Tage,",
-        "sonst insufficient_data), Gate 1 (In-sample, Plateau-Mitte) und nur bei Bestehen",
-        "Gate 2 (--perm2 Permutationen, bestanden bei p < gates.g2_alpha). Gate 1+2 sehen",
-        "nur das Entwicklungsfenster; jedes Template wird unabhaengig bewertet.",
+        "Ablauf je Symbol x Template (Reihenfolge fest, Abbruch beim ersten Durchfall):",
+        "Datenaufteilung (erste --train-days Tage = Entwicklungsfenster, Rest =",
+        "Walk-forward-Bereich, mind. gates.wf_min_days Tage, sonst insufficient_data),",
+        "Gate 1 (In-sample, Plateau-Mitte), Gate 2 (--perm2 Permutationen des",
+        "Entwicklungsfensters, p < gates.g2_alpha), Gate 3 (Walk-forward: auf den letzten",
+        "--train-days Tagen optimieren, gates.wf_step_days Tage handeln, weiterrollen),",
+        "Gate 4 (--perm4 Permutationen nur des Walk-forward-Bereichs, je Version kompletter",
+        "Walk-forward; p < 5 % bei OOS < 2 Jahren, sonst p < 1 %).",
+        "Gate 4 ist langsam (je Permutation ein kompletter Walk-forward): lange Laeufe",
+        "vor dem Schlafen starten, z. B. --perm4 200 --workers <CPU-Kerne - 1>.",
+        "Jedes Template wird unabhaengig bewertet, nie nach OOS-Ergebnissen ausgewaehlt.",
+        "Jede Idee, die Gate 3 erreicht, zaehlt im OOS-Nutzungszaehler state/oos_usage.json",
+        "(Multiple Testing, SPEC 13); ab 2 Ideen auf demselben OOS-Fenster gibt es eine Warnung.",
         "--strategy: ein Template oder Komma-Liste (Standard: alle). --workers N rechnet",
         "die Permutationen parallel (gleiche Zahlen wie --workers 1).",
-        "--perm4 wird akzeptiert, aber erst in Phase 4b (Gate 4) genutzt.",
         "Exit-Code 0 = Lauf technisch durchgelaufen (auch wenn alles abgelehnt oder",
-        "insufficient_data), 1 = Fehler (Daten nicht ladbar oder Template-Fehler).",
+        "insufficient_data), 1 = Fehler (Daten nicht ladbar, Template-Fehler, Zaehler-Datei",
+        "beschaedigt).",
         "Schneller Probelauf (kurzes Entwicklungsfenster, wenige Permutationen):",
         "  %s research --source synthetic --synthetic 0.5 --train-days 365 "
-        "--set gates.wf_min_days=90 --perm2 100" % PROG,
+        "--set gates.wf_min_days=90 --perm2 100 --perm4 20" % PROG,
     ),
 }
 
@@ -525,25 +533,33 @@ def cmd_backtest(args: argparse.Namespace, cfg: Config) -> int:
 
 
 def cmd_research(args: argparse.Namespace, cfg: Config) -> int:
-    """Gate 1+2 je Symbol x Template (SPEC §6); Gate 3+4 folgen in Phase 4b.
+    """Gate 1 -> 4 je Symbol x Template (SPEC §6) mit OOS-Nutzungszaehler (SPEC §13).
 
-    Templates werden vor dem Laden geprueft (unbekannt -> Exit 1). Je Symbol: Bloecke
+    Templates und Zaehler-Datei werden vor dem Laden geprueft (unbekanntes Template oder
+    beschaedigte state/oos_usage.json -> Exit 1, nichts gerechnet). Je Symbol: Bloecke
     sofort ausgeben (lange Laeufe), am Ende die Zusammenfassung. Fortschritt und
     Statuszeilen gehen nach stderr. Exit 0, wenn der Lauf technisch durchlief (auch wenn
     alles abgelehnt oder insufficient_data), 1 bei Ladefehlern oder Template-Fehlern.
     """
-    from . import research
+    from . import oos_usage, research
     from .net import DataError
 
     names = research.resolve_templates(cfg)  # unbekanntes Template -> ValueError (Exit 1)
-    if getattr(args, "perm4", None) is not None:
-        out("Hinweis: --perm4 %d wird erst in Phase 4b (Gate 4) genutzt und in diesem Lauf ignoriert."
-            % cfg.perm4)
+    usage_file = oos_usage.usage_path(cfg)
+    oos_usage.load_usage(usage_file)  # beschaedigt -> DataError (Exit 1), Datei bleibt unveraendert
     out(research.format_header(cfg, names))
     min_p = 1.0 / (1.0 + cfg.perm2)
     if min_p >= cfg.gates.g2_alpha:
         out("Hinweis: mit --perm2 %d ist Gate 2 nicht bestehbar (kleinstmoegliches p = %.4f >= alpha %g)."
             % (cfg.perm2, min_p, cfg.gates.g2_alpha))
+    min_p4 = 1.0 / (1.0 + cfg.perm4)
+    g = cfg.gates
+    if min_p4 >= g.g4_alpha_short:
+        out("Hinweis: mit --perm4 %d ist Gate 4 nicht bestehbar (kleinstmoegliches p = %.4f >= alpha %g)."
+            % (cfg.perm4, min_p4, g.g4_alpha_short))
+    elif min_p4 >= g.g4_alpha_long:
+        out("Hinweis: mit --perm4 %d ist Gate 4 bei OOS >= %g Tagen nicht bestehbar (kleinstmoegliches "
+            "p = %.4f >= alpha %g)." % (cfg.perm4, g.g4_long_oos_days, min_p4, g.g4_alpha_long))
     results = []
     failed = 0
     for sym in cfg.data.symbols:
@@ -561,12 +577,13 @@ def cmd_research(args: argparse.Namespace, cfg: Config) -> int:
     n_ins = sum(1 for r in results if r.verdict == research.VERDICT_INSUFFICIENT)
     n_err = sum(1 for r in results if r.is_error)
     if n_ins:
-        out("Hinweis: %d Kombination(en) mit insufficient_data - mehr Historie laden (z. B. --source "
+        out("Hinweis: %d Idee(n) mit insufficient_data - mehr Historie laden (z. B. --source "
             "binance_perp); --train-days nur zum Ausprobieren verkleinern (SPEC: 1460 Tage)." % n_ins)
+    err("OOS-Nutzungszaehler: %s" % usage_file)
     if failed:
         err("%d von %d Symbolen fehlgeschlagen." % (failed, len(cfg.data.symbols)))
     if n_err:
-        err("%d Kombination(en) mit Fehler (Urteil 'fehler')." % n_err)
+        err("%d Idee(n) mit Fehler (Urteil 'fehler')." % n_err)
     return EXIT_ERROR if (failed or n_err) else EXIT_OK
 
 

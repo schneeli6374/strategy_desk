@@ -5,6 +5,7 @@ wird uebersprungen, falls strategy_desk.data nicht importierbar ist.
 """
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import types
@@ -99,7 +100,7 @@ def test_placeholder_message_and_exit_code(name, phase, capsys):
 
 def test_placeholder_phases():
     assert "backtest" not in cli.PLACEHOLDERS  # seit Phase 2 umgesetzt
-    assert "research" not in cli.PLACEHOLDERS  # seit Phase 4a umgesetzt (Gate 1+2)
+    assert "research" not in cli.PLACEHOLDERS  # seit Phase 4a/4b umgesetzt (Gate 1 -> 4)
     assert cli.PLACEHOLDERS["nightly"] == "6"
     for n in ("paper-tick", "kill", "unkill"):
         assert cli.PLACEHOLDERS[n] == "7a"
@@ -223,28 +224,38 @@ def test_config_error_clean_exit_1(capsys):
     assert "Traceback" not in cap.err + cap.out
 
 
-# ---------------------------------------------------------------- research (Gate 1+2)
+# ---------------------------------------------------------------- research (Gate 1 -> 4)
 
 def _fake_gates(fail=()):
-    """Spion fuer strategy_desk.gates: tsmom besteht Gate 1+2, sonst Gate 1 abgelehnt."""
+    """Spion fuer strategy_desk.gates.run_gates: tsmom besteht alle 4 Gates, ema_cross scheitert
+    an Gate 3 (OOS benutzt), sonst Gate 1 abgelehnt."""
     mod = types.ModuleType("strategy_desk.gates")
     mod.calls = []
 
-    def run_gates_1_2(dev, template, cfg, progress=None):
-        mod.calls.append((template.name, len(dev), cfg, progress))
+    def run_gates(full, split, template, cfg, progress=None):
+        mod.calls.append((template.name, len(full), cfg, progress, split.n_dev))
         if template.name in fail:
             raise RuntimeError("Template %s kaputt" % template.name)
-        g1 = types.SimpleNamespace(gate=1, passed=template.name == "tsmom",
-                                   reason="" if template.name == "tsmom" else "PF 1.02 < 1.15",
+        deep = template.name in ("tsmom", "ema_cross")
+        g1 = types.SimpleNamespace(gate=1, passed=deep, reason="" if deep else "PF 1.02 < 1.15",
                                    metrics={"pf": 1.2, "sharpe": 1.1, "n_trades": 50}, chosen_params={"n": 40},
                                    sweep=None, seconds=0.5)
         if not g1.passed:
             return [g1]
         g2 = types.SimpleNamespace(gate=2, passed=True, reason="", p_value=0.0099, n_perm=100, n_perm_done=100,
-                                   early_stopped=False, metrics={"hits": 0, "real": 1.2}, seconds=3.0)
-        return [g1, g2]
+                                   early_stopped=False, metrics={"hits": 0, "real": 1.2, "alpha": 0.01}, seconds=3.0)
+        ok3 = template.name == "tsmom"
+        g3 = types.SimpleNamespace(gate=3, passed=ok3, reason="" if ok3 else "WF-PF 1.04 < 1.10",
+                                   metrics={"pf": 1.3, "sharpe": 0.9, "total_return": 0.1}, chosen_params={"n": 50},
+                                   wf=None, seconds=1.0)
+        if not ok3:
+            return [g1, g2, g3]
+        g4 = types.SimpleNamespace(gate=4, passed=True, reason="", p_value=0.0196, n_perm=50, n_perm_done=50,
+                                   early_stopped=False, metrics={"hits": 0, "real": 1.3, "alpha": 0.05,
+                                                                 "oos_days": 120.0}, seconds=9.0)
+        return [g1, g2, g3, g4]
 
-    mod.run_gates_1_2 = run_gates_1_2
+    mod.run_gates = run_gates
     return mod
 
 
@@ -257,12 +268,15 @@ def test_research_help_examples_and_notes(capsys):
     assert cli.main(["research", "-h"]) == 0
     text = capsys.readouterr().out
     _ascii(text)
-    assert "(Gate 1+2; Gate 3+4 folgen in Phase 4b)" in text and "Phase 4a/4b" not in text
-    assert "python -m strategy_desk research --source synthetic --synthetic 0.5 --perm2 100 --workers 1" in text
-    assert "python -m strategy_desk research --symbols BTC --tf 4h --perm2 1000 --workers 4" in text
-    assert "--perm4 wird akzeptiert, aber erst in Phase 4b (Gate 4) genutzt." in text
-    assert "kommt in Phase" not in text
+    assert "Idee durch die 4 Gates schicken" in text and "Phase 4b" not in text
+    assert ("python -m strategy_desk research --source synthetic --synthetic 0.5 --perm2 100 --perm4 50 "
+            "--workers 1") in text
+    assert "python -m strategy_desk research --symbols BTC --tf 4h --perm2 1000 --perm4 200 --workers 4" in text
+    assert "Gate 4 ist langsam" in text and "vor dem Schlafen starten" in text
+    assert "state/oos_usage.json" in text and "Multiple Testing" in text
+    assert "--perm4 wird akzeptiert" not in text and "kommt in Phase" not in text
     assert "research" not in cli.PLACEHOLDERS
+    assert cli.COMMANDS["research"][0] == "Idee durch die 4 Gates schicken"
 
 
 def test_research_flags_reach_gates_and_output(monkeypatch, tmp_path, capsys):
@@ -278,26 +292,67 @@ def test_research_flags_reach_gates_and_output(monkeypatch, tmp_path, capsys):
     assert (cfg.perm2, cfg.perm4, cfg.workers, cfg.train_days) == (100, 50, 2, 365)
     assert cfg.engine.objective == "sharpe" and cfg.gates.wf_min_days == 30
     assert cfg.research.templates == ["tsmom", "donchian"]
-    assert fake.calls[0][1] == 365 * 6  # nur das Entwicklungsfenster
+    assert fake.calls[0][1] == 12000 and fake.calls[0][4] == 365 * 6  # volle Bars + Split
     assert fake.calls[0][3] is None     # Standard-Fortschritt der Gates (stderr)
-    assert "Hinweis: --perm4 50 wird erst in Phase 4b (Gate 4) genutzt" in cap.out
-    assert "=== Research (Gate 1+2): 1 Symbol(e) x 2 Template(s) ===" in cap.out
+    assert "--perm4 50 wird erst" not in cap.out  # --perm4 wird jetzt genutzt
+    assert "=== Research (Gate 1-4): 1 Symbol(e) x 2 Template(s) ===" in cap.out
+    assert "Gate 4         50 Permutationen ab Walk-forward-Start" in cap.out
+    assert ("ACHTUNG nicht SPEC-konform: nur 100 Permutationen (SPEC: 1000); nur 50 Gate-4-Permutationen "
+            "(SPEC: >= 200)") in cap.out
     assert "=== Research BTC | tsmom | Ziel sharpe ===" in cap.out
     assert "=== Research BTC | donchian | Ziel sharpe ===" in cap.out
     assert "Hinweis BTC: Synthetische Daten" in cap.out
-    assert "BTC    | tsmom    | bestanden bis Gate 2 |" in cap.out
-    assert "BTC    | donchian | abgelehnt in Gate 1  | PF 1.02 < 1.15" in cap.out
-    assert cap.out.rstrip().endswith("Hinweis: Walk-forward (Gate 3+4) folgt in Phase 4b.")
+    assert "BTC    | tsmom    | bestanden (alle 4 Gates) | alle 4 Gates bestanden" in cap.out
+    assert "| ACHTUNG nicht SPEC-konform: nur 100 Permutationen" in cap.out  # auch im Urteil
+    assert "BTC    | donchian | abgelehnt in Gate 1      | PF 1.02 < 1.15" in cap.out
+    assert "Ideen in diesem Lauf: 2 (alle Symbol x Template) | davon auf OOS bewertet (Gate 3 erreicht): 1" \
+        in cap.out
+    assert "Phase 4b" not in cap.out and "kommt in Phase" not in cap.out
     assert "[BTC 1/2] tsmom" in cap.err and "[BTC 2/2] donchian" in cap.err
-    assert "kommt in Phase" not in cap.out
+    assert "OOS-Nutzungszaehler: %s" % (tmp_path / "state" / "oos_usage.json") in cap.err
     assert list((tmp_path / "data").glob("synthetic_BTC_4h.csv"))
+    data = json.loads((tmp_path / "state" / "oos_usage.json").read_text(encoding="utf-8"))
+    assert [(e["count"], e["templates"]) for e in data.values()] == [(1, ["tsmom"])]
+    assert list(data)[0].startswith("synthetic|BTC|4h|")
 
 
-def test_research_without_perm4_no_hint(monkeypatch, tmp_path, capsys):
+def test_research_second_run_warns_multiple_testing(monkeypatch, tmp_path, capsys):
+    _install_fake(monkeypatch, "gates", _fake_gates())
+    args = _small_research_args(tmp_path, "--strategy", "tsmom,ema_cross,donchian")
+    assert cli.main(args) == 0
+    first = capsys.readouterr().out
+    # schon im ersten Lauf erreichen 2 Ideen Gate 3 -> 2 Bewertungen auf demselben Fenster
+    assert "ACHTUNG Multiple Testing: auf diesem OOS-Fenster wurden bereits 2 Ideen bewertet" in first
+    assert "davon auf OOS bewertet (Gate 3 erreicht): 2" in first
+    assert cli.main(args) == 0
+    second = capsys.readouterr().out
+    assert "ACHTUNG Multiple Testing: auf diesem OOS-Fenster wurden bereits 4 Ideen bewertet" in second
+    assert "ACHTUNG Multiple Testing (BTC synthetic 4h): auf diesem OOS-Fenster wurden bereits 4 Ideen bewertet" \
+        in second
+    assert "BTC    | ema_cross | abgelehnt in Gate 3      | WF-PF 1.04 < 1.10" in second
+
+
+def test_research_broken_usage_file_exit_1_before_loading(monkeypatch, tmp_path, capsys):
+    fake_data = _fake_data_module()
+    _install_fake(monkeypatch, "data", fake_data)
+    fake = _fake_gates()
+    _install_fake(monkeypatch, "gates", fake)
+    f = tmp_path / "state" / "oos_usage.json"
+    f.parent.mkdir(parents=True)
+    f.write_text("{kaputt", encoding="utf-8")
+    assert cli.main(["research", "--strategy", "tsmom", "--root", str(tmp_path)]) == 1
+    cap = capsys.readouterr()
+    assert "FEHLER: OOS-Zaehler" in cap.err and "beschaedigt" in cap.err and "NICHT veraendert" in cap.err
+    assert fake_data.calls == [] and fake.calls == []
+    assert f.read_text(encoding="utf-8") == "{kaputt"
+    assert "Traceback" not in cap.err
+
+
+def test_research_without_extra_flags_no_hint(monkeypatch, tmp_path, capsys):
     _install_fake(monkeypatch, "gates", _fake_gates())
     assert cli.main(_small_research_args(tmp_path, "--strategy", "tsmom")) == 0
     text = capsys.readouterr().out
-    assert "--perm4" not in text and "nicht bestehbar" not in text
+    assert "--perm4" not in text and "nicht bestehbar" not in text and "ACHTUNG nicht SPEC-konform" not in text
 
 
 def test_research_hint_gate2_not_passable(monkeypatch, tmp_path, capsys):
@@ -305,6 +360,16 @@ def test_research_hint_gate2_not_passable(monkeypatch, tmp_path, capsys):
     assert cli.main(_small_research_args(tmp_path, "--strategy", "tsmom", "--perm2", "99")) == 0
     assert "Hinweis: mit --perm2 99 ist Gate 2 nicht bestehbar (kleinstmoegliches p = 0.0100 >= alpha 0.01)." \
         in capsys.readouterr().out
+
+
+def test_research_hint_gate4_not_passable(monkeypatch, tmp_path, capsys):
+    _install_fake(monkeypatch, "gates", _fake_gates())
+    assert cli.main(_small_research_args(tmp_path, "--strategy", "tsmom", "--perm4", "19")) == 0
+    assert "Hinweis: mit --perm4 19 ist Gate 4 nicht bestehbar (kleinstmoegliches p = 0.0500 >= alpha 0.05)." \
+        in capsys.readouterr().out
+    assert cli.main(_small_research_args(tmp_path, "--strategy", "tsmom", "--perm4", "50")) == 0
+    assert ("Hinweis: mit --perm4 50 ist Gate 4 bei OOS >= 730 Tagen nicht bestehbar (kleinstmoegliches "
+            "p = 0.0196 >= alpha 0.01).") in capsys.readouterr().out
 
 
 def test_research_insufficient_data_exit_0(monkeypatch, tmp_path, capsys):
@@ -318,7 +383,9 @@ def test_research_insufficient_data_exit_0(monkeypatch, tmp_path, capsys):
     assert "Urteil         insufficient_data" in cap.out
     assert "insufficient_data: Daten umfassen nur 500.0 Tage" in cap.out
     assert "insufficient_data: 2" in cap.out
-    assert "Hinweis: 2 Kombination(en) mit insufficient_data - mehr Historie laden" in cap.out
+    assert "Hinweis: 2 Idee(n) mit insufficient_data - mehr Historie laden" in cap.out
+    assert "davon auf OOS bewertet (Gate 3 erreicht): 0" in cap.out
+    assert not (tmp_path / "state" / "oos_usage.json").exists()
     assert "Traceback" not in cap.err
 
 
@@ -340,8 +407,8 @@ def test_research_template_error_exit_1(monkeypatch, tmp_path, capsys):
     assert code == 1
     assert [c[0] for c in fake.calls] == ["donchian", "tsmom"]  # weiter nach dem Fehler
     assert "Urteil         fehler: RuntimeError: Template donchian kaputt" in cap.out
-    assert "BTC    | donchian | fehler" in cap.out and "| bestanden bis Gate 2 |" in cap.out
-    assert "1 Kombination(en) mit Fehler" in cap.err
+    assert "BTC    | donchian | fehler" in cap.out and "| bestanden (alle 4 Gates) |" in cap.out
+    assert "1 Idee(n) mit Fehler" in cap.err
     assert "Traceback" not in cap.err
 
 
@@ -372,37 +439,53 @@ def test_research_load_error_partial(monkeypatch, tmp_path, capsys):
     _ascii(cap.out + cap.err)
 
 
+def _real_chain() -> bool:
+    try:
+        from strategy_desk import gates, walkforward  # noqa: F401
+    except ImportError:
+        return False
+    return hasattr(gates, "run_gates") and hasattr(walkforward, "gate3")
+
+
+_E2E = ["--set", "data.synthetic_bars=2910", "--seed", "15",  # seed 15: tsmom besteht alle 4 Gates
+        "--perm2", "100", "--perm4", "20",
+        "--set", "gates.chunk_size=10", "--strategy", "tsmom"]
+
+
+@pytest.mark.skipif(not _real_chain(), reason="gates.run_gates/walkforward fehlen")
 def test_research_real_gates_end_to_end(tmp_path, capsys):
-    pytest.importorskip("strategy_desk.gates")
-    code = cli.main(_small_research_args(tmp_path, "--set", "data.synthetic_bars=2430", "--perm2", "19",
-                                         "--set", "gates.g2_alpha=0.1", "--set", "gates.chunk_size=10",
-                                         "--strategy", "tsmom,ema_cross"))
+    code = cli.main(_small_research_args(tmp_path, *_E2E))
     cap = capsys.readouterr()
     assert code == 0, cap.err
     _ascii(cap.out + cap.err)
-    assert "=== Research BTC | tsmom | Ziel pf ===" in cap.out and "--- Gate 1:" in cap.out
-    assert "Bestanden bis Gate 2:" in cap.out and "fehler: 0" in cap.out
+    for part in ("=== Research BTC | tsmom | Ziel pf ===", "--- Gate 1:", "--- Gate 2:", "--- Gate 3: Walk-forward",
+                 "--- Gate 4: Walk-forward-Permutation", "--- OOS-Nutzung BTC", "fehler: 0",
+                 "BTC    | tsmom    | bestanden (alle 4 Gates) |", "20 von 20 gerechnet",
+                 "davon auf OOS bewertet (Gate 3 erreicht): 1"):
+        assert part in cap.out, part
+    assert "Gate 4: 10/20 Permutationen" in cap.err  # Fortschritt mit Restzeit auf stderr
+    assert "Rest ca." in cap.err
     assert "Traceback" not in cap.err
+    assert (tmp_path / "state" / "oos_usage.json").exists()
 
 
+@pytest.mark.skipif(not _real_chain(), reason="gates.run_gates/walkforward fehlen")
 def test_research_subprocess_workers_identical(tmp_path):
     """python -m strategy_desk research mit --workers 1 und 2 (spawn-Pool): gleiche Zahlen."""
-    pytest.importorskip("strategy_desk.gates")
     outs = []
     for workers in ("1", "2"):
         root = tmp_path / ("w" + workers)
         proc = subprocess.run(
             [sys.executable, "-m", "strategy_desk"]
-            + _small_research_args(root, "--set", "data.synthetic_bars=2430", "--perm2", "19",
-                                   "--set", "gates.g2_alpha=0.1", "--set", "gates.chunk_size=10",
-                                   "--strategy", "tsmom", "--workers", workers),
+            + _small_research_args(root, *_E2E) + ["--workers", workers],
             cwd=str(REPO), capture_output=True, timeout=300,
         )
         assert proc.returncode == 0, proc.stderr.decode("ascii", "replace")
         text = proc.stdout.decode("ascii")
-        assert "--- Gate 2: Permutationstest" in text  # Gate 2 wurde wirklich gerechnet
-        assert b"Gate 2:" in proc.stderr and b"[BTC 1/1] tsmom" in proc.stderr  # Fortschritt auf stderr
-        keep = [ln for ln in text.splitlines() if not ln.startswith(("Laufzeit", "Start (UTC)", "Gate 2   "))]
+        assert "--- Gate 4: Walk-forward-Permutation" in text and "20 von 20 gerechnet" in text  # Gate 4 gerechnet
+        assert b"Gate 2:" in proc.stderr and b"Gate 4:" in proc.stderr and b"[BTC 1/1] tsmom" in proc.stderr
+        keep = [ln for ln in text.splitlines()
+                if not ln.startswith(("Laufzeit", "Start (UTC)", "Zeitraum", "Gate 2   ", "Gate 4   "))]
         outs.append("\n".join(keep))
     assert outs[0] == outs[1]
 
