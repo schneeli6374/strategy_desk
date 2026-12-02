@@ -383,7 +383,8 @@ def _equity_svg(eq: Dict[str, Any], folds: Sequence[Dict[str, Any]]) -> str:
             lab = "%d" % int(round(x))
         anchor = "start" if j == 0 else ("end" if j == nt - 1 else "middle")
         out.append('<line class="axis" x1="%s" y1="%s" x2="%s" y2="%s"/>' % (_c(X(x)), _c(T + ph), _c(X(x)), _c(T + ph + 5)))
-        out.append('<text class="tick" x="%s" y="%s" text-anchor="%s">%s</text>' % (_c(X(x)), _c(T + ph + 18), anchor, _e(lab)))
+        out.append('<text class="tick%s" x="%s" y="%s" text-anchor="%s">%s</text>'
+                   % (" mid" if j in (1, nt - 2) else "", _c(X(x)), _c(T + ph + 20), anchor, _e(lab)))
     out.append('<text class="axtitle" x="%s" y="%s" text-anchor="middle">%s</text>'
                % (_c(L + pw / 2), _c(H - 6), "Datum (Out-of-sample)" if use_time else "Messpunkt"))
     out.append('<text class="axtitle" x="14" y="%s" text-anchor="middle" transform="rotate(-90 14 %s)">Equity (Start = 1)</text>'
@@ -863,7 +864,7 @@ footer .two{margin-top:8px}footer ul{margin:4px 0 0;padding-left:20px}
 footer .nfr{font-weight:700;margin-top:12px}
 @media (max-width:700px){.gates{grid-template-columns:1fr}}
 @media (max-width:520px){body{font-size:14px}.wrap{padding:14px 10px 30px}.idea{padding:12px}h1{font-size:1.35rem}
-.chart{min-width:460px}.chart text{font-size:15px}table.data td.reason{min-width:170px}table.ov td{white-space:normal}}
+.chart text{font-size:19px}.chart .mid{display:none}table.data td.reason{min-width:170px}table.ov td{white-space:normal}}
 """
 
 
