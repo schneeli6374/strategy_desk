@@ -352,7 +352,7 @@ def test_research_without_extra_flags_no_hint(monkeypatch, tmp_path, capsys):
     _install_fake(monkeypatch, "gates", _fake_gates())
     assert cli.main(_small_research_args(tmp_path, "--strategy", "tsmom")) == 0
     text = capsys.readouterr().out
-    assert "--perm4" not in text and "nicht bestehbar" not in text and "ACHTUNG nicht SPEC-konform" not in text
+    assert "--perm4" not in text and "nicht bestehbar" not in text and "Permutationen (SPEC" not in text
 
 
 def test_research_hint_gate2_not_passable(monkeypatch, tmp_path, capsys):

@@ -203,8 +203,9 @@ def test_verdicts_in_template_order(monkeypatch):
     assert v["zscore_revert"].reason == "p = 0.3000 >= alpha 0.05"
     assert v["tsmom"].verdict == "bestanden (alle 4 Gates)" and v["tsmom"].passed_all
     assert v["tsmom"].reason == ("alle 4 Gates bestanden (Gate 2: p = 0.0040; Gate 3: WF-PF 1.23, WF-Sharpe 0.91, "
-                                 "Gesamtreturn 12.30 %; Gate 4: p = 0.0099)")
-    assert "ACHTUNG" not in v["tsmom"].reason  # Standard-Config ist SPEC-konform
+                                 "Gesamtreturn 12.30 %; Gate 4: p = 0.0099)"
+                                 " | ACHTUNG nicht SPEC-konform: train_days 100 statt 1460 (SPEC: 4 Jahre)")
+    assert "Permutationen (SPEC" not in v["tsmom"].reason  # Permutationszahlen sind SPEC-konform
     assert [r.passed_all for r in res] == [False, False, False, False, True]
     assert [r.oos_used for r in res] == [False, False, True, True, True]
     for r in res:
@@ -289,7 +290,7 @@ def test_spec_warnings_in_passed_reason(monkeypatch):
     cfg = _cfg(templates=["tsmom", "donchian"], perm2=100, perm4=50)
     res = run_research("BTC", cfg, bars=_bars(), progress=False)
     assert res[0].reason.endswith(" | ACHTUNG nicht SPEC-konform: nur 100 Permutationen (SPEC: 1000); "
-                                  "nur 50 Gate-4-Permutationen (SPEC: >= 200)")
+                                  "nur 50 Gate-4-Permutationen (SPEC: >= 200); train_days 100 statt 1460 (SPEC: 4 Jahre)")
     assert "ACHTUNG" not in res[1].reason  # nur im Urteil "bestanden"
     cfg.gates.g4_alpha_short = 0.1
     res = run_research("BTC", cfg, bars=_bars(), progress=False)
@@ -641,11 +642,13 @@ def test_format_header():
     assert "Gate 4         200 Permutationen ab Walk-forward-Start (je Version kompletter Walk-forward), bestanden " \
            "bei p < 0.05 (OOS < 730 Tage) bzw. p < 0.01, Seed 54321, workers 1" in text
     assert "Gate 4 ist langsam" in text and "vor dem Schlafen starten" in text
-    assert "ACHTUNG" not in text
+    # kleine Test-Config (train_days 100) ist selbst eine SPEC-Abweichung -> genau diese Warnung
+    assert "ACHTUNG nicht SPEC-konform: train_days 100 statt 1460" in text
+    assert "Permutationen (SPEC" not in text
     cfg.perm2, cfg.perm4 = 100, 50
     warn = research.format_header(cfg, ["tsmom"])
     assert ("ACHTUNG nicht SPEC-konform: nur 100 Permutationen (SPEC: 1000); nur 50 Gate-4-Permutationen "
-            "(SPEC: >= 200) - Ergebnisse nur als Demo/Test werten.") in warn
+            "(SPEC: >= 200); train_days 100 statt 1460 (SPEC: 4 Jahre) - Ergebnisse nur als Demo/Test werten.") in warn
 
 
 # ---------------------------------------------------------------------------
@@ -764,3 +767,64 @@ def test_e2e_workers_identical(tmp_path):
     assert [g.gate for g in r1[0].gates] == [1, 2, 3, 4] and r1[0].gates[3].n_perm_done == 20  # Pool gerechnet
     assert _signature(r1) == _signature(r2)
     assert format_research(r1, show_times=False) == format_research(r2, show_times=False)
+
+
+# ---- Review 4b: OOS-Zaehler zaehlt vor Gate 3, auch wenn Gate 3/4 abbrechen; Teilergebnisse bleiben
+def test_oos_counted_before_gate3_even_if_gate4_crashes(monkeypatch, tmp_path):
+    from strategy_desk import gates as real_gates, oos_usage
+
+    calls = {"on_oos": 0}
+
+    def crashing_run_gates(full, split, template, cfg, progress=None, on_oos=None):
+        g1 = _g1(True, "")
+        g2 = types.SimpleNamespace(gate=2, passed=True, reason="", p_value=0.001, n_perm=100, n_perm_done=100,
+                                   early_stopped=False, metrics={"hits": 0, "real": 1.2, "alpha": 0.01},
+                                   seconds=1.0)
+        on_oos()
+        calls["on_oos"] += 1
+        exc = RuntimeError("Worker abgestuerzt in Gate 4")
+        exc.partial_results = [g1, g2]
+        raise exc
+
+    monkeypatch.setattr(real_gates, "run_gates", crashing_run_gates)
+    cfg = _cfg(templates=["tsmom"])
+    cfg.paths.root = tmp_path
+    res = run_research("BTC", cfg, bars=_bars(), progress=False)
+    assert calls["on_oos"] == 1
+    assert res[0].verdict.startswith("fehler:") and res[0].oos_used
+    assert [g.gate for g in res[0].gates] == [1, 2]  # fertige Gates nicht verworfen
+    data = oos_usage.load_usage(oos_usage.usage_path(cfg))
+    assert sum(v["count"] for v in data.values()) == 1
+
+
+def test_run_gates_calls_on_oos_once_and_attaches_partial(monkeypatch):
+    """Echte run_gates: on_oos genau einmal vor Gate 3; Ausnahme in Gate 4 traegt Gate 1-3."""
+    from strategy_desk import gates, split as split_mod, data
+
+    df = data.make_synthetic("4h", 3000, seed=4, edge=0.6)
+    full = data.Bars(df, "PLANT", "4h", "synthetic")
+    cfg = _cfg(templates=["tsmom"])
+    cfg.gates.g1_min_pf = 0.0
+    cfg.gates.g1_min_sharpe = -99.0
+    cfg.gates.g1_min_trades = 1
+    cfg.gates.g1_max_pf = 99.0
+    cfg.gates.g1_max_sharpe = 99.0
+    cfg.gates.g3_min_pf = 0.0
+    cfg.gates.g3_min_sharpe = -99.0
+    cfg.gates.g3_min_profitable_folds = 0.0
+    cfg.sweep.min_frac_pf_gt_1 = 0.0
+    cfg.sweep.min_plateau_ratio = 0.0
+    cfg.perm2 = 100
+    cfg.gates.g2_alpha = 0.99  # nur Testkette: Gate 2 soll sicher bestehen
+    sp = split_mod.split_dev_wf(full, cfg.train_days, cfg.gates.wf_min_days)
+    seen = []
+
+    def boom(*a, **k):
+        raise RuntimeError("gate4 kaputt")
+
+    from strategy_desk import walkforward
+    monkeypatch.setattr(walkforward, "gate3", boom)  # Abbruch beim ersten OOS-Zugriff
+    with pytest.raises(RuntimeError) as ei:
+        gates.run_gates(full, sp, "tsmom", cfg, progress=False, on_oos=lambda: seen.append(1))
+    assert seen == [1]  # vor Gate 3 gezaehlt
+    assert [g.gate for g in ei.value.partial_results] == [1, 2]

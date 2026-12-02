@@ -394,4 +394,16 @@ def spec_warnings_g4(cfg: "Config") -> List[str]:
             g.g4_alpha_short, g.g4_alpha_long, SPEC_ALPHA_G4[0], SPEC_ALPHA_G4[1]))
     if int(cfg.perm4) < SPEC_PERM4:
         out.append("nur %d Gate-4-Permutationen (SPEC: >= %d)" % (int(cfg.perm4), SPEC_PERM4))
+    d = GateConfig()
+    if int(g.g4_long_oos_days) > d.g4_long_oos_days:
+        out.append("g4_long_oos_days %d > %d (alpha 1 %% greift spaeter als in der SPEC)"
+                   % (int(g.g4_long_oos_days), d.g4_long_oos_days))
+    for name, label in (("g3_min_pf", "WF-PF"), ("g3_min_sharpe", "WF-Sharpe"),
+                        ("g3_min_profitable_folds", "Anteil profitabler Folds")):
+        if float(getattr(g, name)) < float(getattr(d, name)):
+            out.append("Gate-3-Schwelle %s %g < SPEC %g" % (label, float(getattr(g, name)), float(getattr(d, name))))
+    if int(cfg.train_days) != 1460:
+        out.append("train_days %d statt 1460 (SPEC: 4 Jahre)" % int(cfg.train_days))
+    if int(g.wf_step_days) != d.wf_step_days:
+        out.append("wf_step_days %d statt %d" % (int(g.wf_step_days), d.wf_step_days))
     return out

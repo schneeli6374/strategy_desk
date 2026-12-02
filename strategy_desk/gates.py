@@ -971,7 +971,14 @@ def gate4(
 # ---------------------------------------------------------------------------
 # Gesamtkette Gate 1 -> 4
 # ---------------------------------------------------------------------------
-def run_gates(full: Any, split: Any, template: Any, cfg: Any, progress: ProgressArg = None) -> List[GateResult]:
+def run_gates(
+    full: Any,
+    split: Any,
+    template: Any,
+    cfg: Any,
+    progress: ProgressArg = None,
+    on_oos: Optional[Callable[[], Any]] = None,
+) -> List[GateResult]:
     """Alle 4 Gates in fester Reihenfolge, Abbruch beim ersten Durchfall (SPEC §6).
 
     full: alle Bars, split: split.split_dev_wf(full, ...). Gate 1 + 2 laufen auf
@@ -982,24 +989,38 @@ def run_gates(full: Any, split: Any, template: Any, cfg: Any, progress: Progress
     von Gate 3. progress geht an Gate 2 und Gate 4. Rueckgabe: Liste der gerechneten
     Gates (1 bis 4 Eintraege; der letzte ist der erste Durchfall, falls es einen gibt).
     Ausnahmen (z. B. InsufficientData aus Gate 3, wenn keine Fold moeglich ist, oder
-    Fehler in einem Worker) werden nicht abgefangen, sondern an den Aufrufer
-    (research) weitergereicht.
+    Fehler in einem Worker, auch Strg+C) werden an den Aufrufer (research)
+    weitergereicht; die bis dahin fertigen Gates haengen dann als Attribut
+    ``partial_results`` an der Ausnahme (fuer Log/Report, nichts geht verloren).
+
+    on_oos: wird genau einmal aufgerufen, BEVOR Gate 3 den Walk-forward-Bereich liest
+    (SPEC §13: jede OOS-Bewertung zaehlt, auch wenn Gate 3/4 danach abbrechen).
     """
     tpl = _resolve_template(template)
-    dev = _split.dev_bars(full, split)
-    results = run_gates_1_2(dev, tpl, cfg, progress=progress)
-    if len(results) < 2 or not results[-1].passed:
-        return results
-    from . import walkforward  # lazy: walkforward importiert gates
+    results: List[GateResult] = []
+    try:
+        dev = _split.dev_bars(full, split)
+        results.extend(run_gates_1_2(dev, tpl, cfg, progress=progress))
+        if len(results) < 2 or not results[-1].passed:
+            return results
+        from . import walkforward  # lazy: walkforward importiert gates
 
-    g3 = walkforward.gate3(full, split, tpl, cfg)
-    results.append(g3)
-    if not g3.passed:
+        if on_oos is not None:
+            on_oos()
+        g3 = walkforward.gate3(full, split, tpl, cfg)
+        results.append(g3)
+        if not g3.passed:
+            return results
+        if g3.wf is None:
+            raise RuntimeError("Gate 3 lieferte kein Walk-forward-Ergebnis (wf fehlt)")
+        g4 = gate4(full, split, tpl, cfg, real_value=g3.wf.value, progress=progress)
+        g4.wf = g3.wf
+        g4.chosen_params = dict(g3.chosen_params) if g3.chosen_params is not None else None
+        results.append(g4)
         return results
-    if g3.wf is None:
-        raise RuntimeError("Gate 3 lieferte kein Walk-forward-Ergebnis (wf fehlt)")
-    g4 = gate4(full, split, tpl, cfg, real_value=g3.wf.value, progress=progress)
-    g4.wf = g3.wf
-    g4.chosen_params = dict(g3.chosen_params) if g3.chosen_params is not None else None
-    results.append(g4)
-    return results
+    except BaseException as exc:
+        try:
+            exc.partial_results = list(results)  # type: ignore[attr-defined]
+        except Exception:  # pragma: no cover - Ausnahmen ohne Attribute (sehr selten)
+            pass
+        raise

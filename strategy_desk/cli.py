@@ -176,7 +176,7 @@ COMMAND_NOTES: Dict[str, tuple] = {
         "beschaedigt).",
         "Schneller Probelauf (kurzes Entwicklungsfenster, wenige Permutationen):",
         "  %s research --source synthetic --synthetic 0.5 --train-days 365 "
-        "--set gates.wf_min_days=90 --perm2 100 --perm4 20" % PROG,
+        "--set gates.wf_min_days=90 --perm2 100 --perm4 100" % PROG,
     ),
 }
 

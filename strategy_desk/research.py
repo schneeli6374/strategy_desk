@@ -313,25 +313,41 @@ def run_research(
         if log is not None:
             log("%s: Gate 1+2 auf dem Entwicklungsfenster (%d Bars), Gate 3+4 auf dem Walk-forward-"
                 "Bereich (%d Bars) ..." % (tag, split.n_dev, split.n_wf))
+        counted = {"done": False}
+
+        def _on_oos(_tpl_name: str = tpl.name, _counted: Dict[str, bool] = counted) -> None:
+            # SPEC §13: zaehlen, BEVOR Gate 3 den OOS-Bereich liest - auch wenn Gate 3/4
+            # danach mit Fehler oder Strg+C abbrechen; Schreibfehler -> Abbruch
+            if not _counted["done"]:
+                _counted["done"] = True
+                if usage_file is not None:
+                    oos_usage.record(usage_file, key, _tpl_name)
+
         try:
             full = _fresh_bars(bars)  # je Template neu: eigener Cache, keine Abhaengigkeit
-            gate_results = list(gates.run_gates(full, split, tpl, cfg, progress=progress))
+            try:
+                raw = gates.run_gates(full, split, tpl, cfg, progress=progress, on_oos=_on_oos)
+            except TypeError as exc:  # aeltere/gefakte run_gates ohne on_oos
+                if "on_oos" not in str(exc):
+                    raise
+                raw = gates.run_gates(full, split, tpl, cfg, progress=progress)
+            gate_results = list(raw)
             verdict, reason, passed = _verdict(gate_results)
             if passed:
                 warn = _spec_warn(cfg)
                 if warn:
                     reason += " | ACHTUNG nicht SPEC-konform: " + "; ".join(warn)
         except InsufficientData as exc:  # z. B. keine Walk-forward-Fold moeglich
-            gate_results = []
+            gate_results = list(getattr(exc, "partial_results", None) or [])
             verdict, reason, passed = VERDICT_INSUFFICIENT, str(exc), False
         except Exception as exc:  # ein kaputtes Template stoppt den Lauf nicht
-            gate_results = []
+            gate_results = list(getattr(exc, "partial_results", None) or [])  # fertige Gates behalten
             text = _exc_text(exc)
             verdict, reason, passed = VERDICT_ERROR_PREFIX + text, text, False
-        oos_used = any(_gate_num(g) >= 3 for g in gate_results)
-        if oos_used and usage_file is not None:
-            # sofort zaehlen (auch wenn der Lauf spaeter abbricht); Schreibfehler -> Abbruch
-            oos_usage.record(usage_file, key, tpl.name)
+        # Fallback fuer run_gates ohne on_oos (Fakes): nach Ergebnis zaehlen
+        if not counted["done"] and any(_gate_num(g) >= 3 for g in gate_results):
+            _on_oos()
+        oos_used = bool(counted["done"])
         seconds = time.perf_counter() - t0
         if log is not None:
             log("%s: %s (%.1f s)" % (tag, verdict, seconds))
