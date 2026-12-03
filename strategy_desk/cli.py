@@ -71,23 +71,27 @@ COMMANDS: Dict[str, tuple] = {
         ["paper-tick", "paper-tick --scheduler"],
     ),
     "promote": (
-        "Strategie eine Stufe hoeher setzen, nur mit --approve (Phase 7b)",
-        ["promote --strategy <name> --approve"],
+        "Strategie genau eine Stufe hoeher setzen (lab->paper->match->live_small->full) oder --retire",
+        [
+            'promote --strategy "BTC|ema_cross|fast=10,mult=1.5"',
+            'promote --strategy "BTC|ema_cross|fast=10,mult=1.5" --approve',
+            'promote --strategy "BTC|ema_cross|fast=10,mult=1.5" --retire --reason "Edge-verfallen"',
+        ],
     ),
     "recheck": (
-        "Woechentlicher Re-Check (Gate 3+4) aktiver Strategien (Phase 7b)",
-        ["recheck"],
+        "Woechentlicher Re-Check (Gate 3+4) aktiver Strategien, stuft bei Durchfall ins Labor zurueck",
+        ['recheck', 'recheck --strategy "BTC|ema_cross|fast=10,mult=1.5"', "recheck --scheduler"],
     ),
     "status": (
-        "Tabelle aller Strategien mit Stufe, Paper-PF, Drift-z (Phase 7b)",
-        ["status"],
+        "Tabelle aller Strategien: Stufe, Tage in Stufe, Paper-PF/-Return, Drift-z, Recheck (nur lesend)",
+        ["status", "status --root ./mein_desk"],
     ),
     "kill": (
-        "Kill-Switch setzen: Datei state/KILL stoppt alles (Phase 7b; paper-tick prueft state/KILL schon jetzt)",
-        ["kill"],
+        "Kill-Switch setzen: Datei state/KILL stoppt paper-tick und sperrt promote",
+        ['kill --reason "Wartung"', "kill"],
     ),
     "unkill": (
-        "Kill-Switch aufheben (Phase 7b)",
+        "Kill-Switch aufheben (state/KILL entfernen)",
         ["unkill"],
     ),
     "selftest": (
@@ -98,11 +102,6 @@ COMMANDS: Dict[str, tuple] = {
 
 # Platzhalter-Befehle -> Phase, in der sie umgesetzt werden
 PLACEHOLDERS: Dict[str, str] = {
-    "kill": "7b",
-    "unkill": "7b",
-    "promote": "7b",
-    "recheck": "7b",
-    "status": "7b",
     "selftest": "8",
 }
 
@@ -161,6 +160,33 @@ def _epilog(name: str) -> str:
 
 # Zusatz-Hinweise in der Hilfe einzelner Befehle (nach den Beispielen)
 COMMAND_NOTES: Dict[str, tuple] = {
+    "recheck": (
+        "Rechnet fuer jede aktive Strategie (paper/match/live_small/full) Gate 3 + Gate 4 auf den",
+        "neuesten Daten neu (gleiche Funktionen/Config wie research, Teil-Gitter aus idea.axes).",
+        "Durchfall oder Drift-Kill -> Stufe lab ('zurueck ins Labor'); nie nach oben.",
+        "Ergebnis in desk.json unter last_recheck. Zaehlt nicht im OOS-Nutzungszaehler.",
+        "--strategy: exakte Strategie-ID (keine Template-Liste). --train-days/--perm4/--workers",
+        "wie bei research. Exit-Code 0 = alles gerechnet (auch bei Herabstufungen),",
+        "1 = Daten-/Schreibfehler, insufficient_data oder unbekannte ID.",
+        "Woechentlich per Scheduler (--scheduler; run_recheck.bat/.sh schreiben nach logs/).",
+    ),
+    "promote": (
+        "Genau eine Stufe je Aufruf, nie automatisch nach oben:",
+        "  lab->paper: nur nach neuer nightly-Bestaetigung (alter Ledger wird archiviert, kein Nachholen)",
+        "  paper->match: >= 14 Tage Paper, >= 1 Trade, n >= 20, Drift-z >= -2, Drawdown im WF-Rahmen",
+        "  match->live_small, live_small->full: NUR mit --approve (+ dieselben Pruefungen; full erst",
+        "  nach >= 28 Tagen live_small). Echtgeld-Handel ist nicht Teil dieses Projekts - reine Buchhaltung.",
+        "  retired ist endgueltig. KILL aktiv -> jede Befoerderung abgelehnt. Exit 0 = geaendert, 1 = abgelehnt.",
+    ),
+    "status": (
+        "Kopf: Portfolio-Equity, KILL ja/nein, Tagesverlust-Sperre ja/nein, offene Positionen x/max.",
+        "Tabelle sortiert nach Stufe (lab, paper, match, live_small, full, retired), dann ID;",
+        "n/a, wo keine Grundlage existiert (kein Ledger, keine Returns, Drift-z nicht berechenbar).",
+        "'*' bei Letzter Recheck = faellig (aelter als promo.recheck_days oder nie).",
+        "Lange IDs werden in der Tabelle gekuerzt; die vollen IDs (fuer promote --strategy)",
+        "stehen darunter. Liest nur - einzige Ausnahme: ein offenes paper-tick-Journal wird",
+        "zuerst angewendet. Exit-Code 0, beschaedigte desk.json/Ledger -> Meldung, Exit-Code 1.",
+    ),
     "paper-tick": (
         "Verarbeitet je aktiver Strategie aus state/desk.json (Stufe paper/match/live_small/full,",
         "alle NUR als Paper gebucht - nie echte Orders) alle neuen geschlossenen Bars:",
@@ -439,25 +465,34 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_paper_tick)
 
     p = add("promote", [root_p])
-    p.add_argument("--strategy", default=None, metavar="NAME", help="Name der Strategie")
+    p.add_argument("--strategy", default=None, metavar="ID",
+                   help="exakte Strategie-ID aus desk.json, z. B. \"BTC|ema_cross|fast=10,mult=1.5\" "
+                        "(IDs per status anzeigen)")
     p.add_argument("--approve", action="store_true",
-                   help="ausdrueckliche Freigabe (Pflicht fuer jede Promotion)")
-    p.set_defaults(func=None)
+                   help="ausdrueckliche Freigabe - Pflicht fuer match->live_small und live_small->full "
+                        "(reine Buchhaltung, kein Echtgeld-Handel)")
+    p.add_argument("--retire", action="store_true",
+                   help="Strategie endgueltig auf retired setzen (jede Stufe)")
+    p.add_argument("--reason", default=None, help="Grund fuer --retire (kommt in die history)")
+    p.set_defaults(func=cmd_promote)
 
     p = add("recheck", [root_p, research_p])
-    p.add_argument("--strategy", default=None, metavar="NAME",
-                   help="nur diese Strategie pruefen (Standard: alle aktiven)")
-    p.set_defaults(func=None)
+    p.add_argument("--strategy", default=None, metavar="ID",
+                   help="nur diese Strategie pruefen, exakte ID aus 'status' (Standard: alle aktiven)")
+    p.add_argument("--scheduler", action="store_true",
+                   help="woechentliche Befehle (So 20:00) fuer Windows-Aufgabenplanung und cron "
+                        "anzeigen (richtet nichts ein)")
+    p.set_defaults(func=cmd_recheck)
 
     p = add("status", [root_p])
-    p.set_defaults(func=None)
+    p.set_defaults(func=cmd_status)
 
     p = add("kill", [root_p])
     p.add_argument("--reason", default=None, help="Grund (wird in state/KILL geschrieben)")
-    p.set_defaults(func=None)
+    p.set_defaults(func=cmd_kill)
 
     p = add("unkill", [root_p])
-    p.set_defaults(func=None)
+    p.set_defaults(func=cmd_unkill)
 
     p = add("selftest", [root_p])
     p.add_argument("--full", action="store_true",
@@ -826,6 +861,66 @@ def cmd_paper_tick(args: argparse.Namespace, cfg: Config) -> int:
 
     res = paper.run_tick(cfg, log=out, alarm=err)
     out(paper.format_tick(res))
+    return EXIT_ERROR if res.exit_code else EXIT_OK
+
+
+def cmd_status(args: argparse.Namespace, cfg: Config) -> int:
+    """status (SPEC 9): Tabelle aller Strategien (strategy_desk.status). Liest nur; einzige
+    Ausnahme: paper.load_state wendet ein offenes paper-tick-Journal an. Exit 0, kaputte
+    Dateien -> DataError (Exit 1 mit Meldung in main)."""
+    from . import status  # erst hier importieren (schneller Start)
+
+    out(status.format_status(status.collect_status(cfg)))
+    return EXIT_OK
+
+
+def cmd_promote(args: argparse.Namespace, cfg: Config) -> int:
+    """promote (SPEC 9): Ablauf in promote.promote; Exit 0 = Stufe geaendert, 1 = abgelehnt."""
+    from . import promote
+
+    if not getattr(args, "strategy", None):
+        raise ValueError("--strategy ID fehlt (exakte ID aus desk.json, IDs per status anzeigen)")
+    res = promote.promote(cfg, args.strategy, approve=bool(args.approve), retire=bool(args.retire),
+                          reason=args.reason)
+    out(promote.format_promote(res))
+    return EXIT_OK if res.exit_code == 0 else EXIT_ERROR
+
+
+def cmd_kill(args: argparse.Namespace, cfg: Config) -> int:
+    """kill: state/KILL atomar anlegen (idempotent), Zeile in state/kill_history.jsonl."""
+    from . import promote
+
+    res = promote.kill(cfg, reason=getattr(args, "reason", None))
+    (out if res.exit_code == 0 else err)(res.text)
+    return EXIT_OK if res.exit_code == 0 else EXIT_ERROR
+
+
+def cmd_unkill(args: argparse.Namespace, cfg: Config) -> int:
+    """unkill: state/KILL entfernen (idempotent), Zeile in state/kill_history.jsonl."""
+    from . import promote
+
+    res = promote.unkill(cfg)
+    (out if res.exit_code == 0 else err)(res.text)
+    return EXIT_OK if res.exit_code == 0 else EXIT_ERROR
+
+
+def cmd_recheck(args: argparse.Namespace, cfg: Config) -> int:
+    """Re-Check (SPEC 9): Ablauf in recheck.run_recheck; hier nur Flags und Ausgabe.
+
+    --strategy ist hier eine Strategie-ID: args.strategy wird direkt gelesen,
+    cfg.research.templates (von config_from_args gesetzt) wird ignoriert.
+    --scheduler rechnet nichts (Exit 0). Sonst Exit-Code aus dem Ergebnis.
+    """
+    if getattr(args, "scheduler", False):
+        from .config import project_root
+        from .scheduler import format_recheck_scheduler_help
+
+        out(format_recheck_scheduler_help(project_root()))  # Wrapper liegen im Paketordner
+        return EXIT_OK
+    from . import recheck  # erst hier importieren (schneller Start)
+
+    res = recheck.run_recheck(cfg, getattr(args, "strategy", None), log=out)
+    out(recheck.format_recheck(res))
     return EXIT_ERROR if res.exit_code else EXIT_OK
 
 

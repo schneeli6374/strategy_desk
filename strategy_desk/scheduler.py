@@ -159,3 +159,66 @@ def format_paper_scheduler_help(project_dir: PathLike) -> str:
         "      (stdout+stderr, Kopf/Fuss mit Zeitstempel, Exit-Code).",
     ]
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Re-Check (Phase 7b): woechentlich, Sonntag 20:00
+# ---------------------------------------------------------------------------
+RECHECK_TASK_NAME = "StrategyDesk Recheck"
+RECHECK_TIME = "20:00"
+
+
+def recheck_windows_commands(project_dir: PathLike) -> List[str]:
+    """schtasks-Befehle (cmd.exe) fuer den woechentlichen Re-Check: Aufgabe anlegen
+    (/SC WEEKLY /D SUN /ST 20:00, /F = ueberschreiben) und einmal sofort starten."""
+    bat = _as_path(project_dir) / "run_recheck.bat"
+    tr = '"\\"' + str(bat) + '\\""'
+    return [
+        f'schtasks /Create /TN "{RECHECK_TASK_NAME}" /TR {tr} /SC WEEKLY /D SUN /ST {RECHECK_TIME} /F',
+        f'schtasks /Run /TN "{RECHECK_TASK_NAME}"',
+    ]
+
+
+def recheck_cron_line(project_dir: PathLike) -> str:
+    """crontab-Zeile: sonntags 20:00 (% wird als \\% maskiert)."""
+    quoted = _sh_quote(str(_as_path(project_dir))).replace("%", "\\%")
+    return f"0 20 * * 0 cd {quoted} && sh run_recheck.sh >/dev/null 2>&1"
+
+
+def format_recheck_scheduler_help(project_dir: PathLike) -> str:
+    """Hilfeseite (ASCII, abgesehen vom Pfad) fuer den woechentlichen Re-Check."""
+    root = _as_path(project_dir)
+    win = recheck_windows_commands(root)
+    cron = recheck_cron_line(root)
+    ashell = f"cd {_sh_quote(str(root))} && sh run_recheck.sh"
+    logs = root / "logs"
+    lines = [
+        f"Re-Check planen (SPEC 9) - woechentlich sonntags {RECHECK_TIME} Uhr",
+        "=" * 50,
+        "Hinweis: Dieser Befehl fuehrt nichts aus - Befehle selbst kopieren.",
+        "recheck rechnet Gate 3 + Gate 4 fuer alle aktiven Strategien neu (Gate 4 ist",
+        "langsam) und stuft bei Durchfall oder Drift-Kill ins Labor zurueck - nie nach oben.",
+        "",
+        "1) Windows (Task Scheduler), in cmd.exe ausfuehren:",
+        f"   {win[0]}",
+        "   Sofort testen:",
+        f"   {win[1]}",
+        f'   Entfernen: schtasks /Delete /TN "{RECHECK_TASK_NAME}" /F',
+        "   - Der PC muss an sein und darf nicht im Ruhezustand sein (Standard: nur bei Anmeldung).",
+        "   - Anderer Python: Umgebungsvariable STRATEGY_DESK_PYTHON auf python.exe setzen.",
+        "",
+        "2) Linux/macOS (cron), mit 'crontab -e' diese Zeile eintragen:",
+        f"   {cron}",
+        "   - cron hat einen kurzen PATH: ggf. STRATEGY_DESK_PYTHON=/pfad/zu/python3",
+        "     vor 'sh run_recheck.sh' setzen.",
+        "",
+        "3) iPad (a-Shell): a-Shell hat kein cron.",
+        "   In der iOS-App 'Kurzbefehle' eine woechentliche Automation mit dem",
+        "   a-Shell-Kurzbefehl (Execute Command) und diesem Befehl anlegen:",
+        f"   {ashell}",
+        "   - lange Gate-4-Laeufe besser am PC.",
+        "",
+        f"Logs: {logs / 'recheck_<YYYY-MM-DD>.log'}",
+        "      (stdout+stderr, Kopf/Fuss mit Zeitstempel, Exit-Code).",
+    ]
+    return "\n".join(lines)

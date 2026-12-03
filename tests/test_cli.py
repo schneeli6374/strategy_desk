@@ -103,15 +103,14 @@ def test_placeholder_phases():
     assert "research" not in cli.PLACEHOLDERS  # seit Phase 4a/4b umgesetzt (Gate 1 -> 4)
     assert "nightly" not in cli.PLACEHOLDERS  # seit Phase 6 umgesetzt (tests/test_nightly.py)
     assert "paper-tick" not in cli.PLACEHOLDERS  # seit Phase 7a umgesetzt (tests/test_paper_cli.py)
-    for n in ("kill", "unkill"):  # SPEC Anhang A: kill/unkill in Phase 7b
-        assert cli.PLACEHOLDERS[n] == "7b"
-    for n in ("promote", "recheck", "status"):
-        assert cli.PLACEHOLDERS[n] == "7b"
+    for n in ("kill", "unkill", "promote"):  # seit Phase 7b umgesetzt (tests/test_promote.py)
+        assert n not in cli.PLACEHOLDERS
+    assert "recheck" not in cli.PLACEHOLDERS  # seit Phase 7b umgesetzt (tests/test_recheck.py)
+    assert "status" not in cli.PLACEHOLDERS  # seit Phase 7b umgesetzt (tests/test_status.py)
     assert cli.PLACEHOLDERS["selftest"] == "8"
 
 
 def test_placeholder_flags_exist(capsys):
-    assert cli.main(["promote", "--strategy", "ema_x", "--approve"]) == 2
     assert cli.main(["selftest", "--full"]) == 2
     assert "kommt in Phase" in capsys.readouterr().out
 
@@ -728,8 +727,17 @@ def test_subprocess_main_help():
 
 def test_subprocess_placeholder_exit_code():
     proc = subprocess.run(
-        [sys.executable, "-m", "strategy_desk", "status"],
+        [sys.executable, "-m", "strategy_desk", "selftest"],
         cwd=str(REPO), capture_output=True, timeout=60,
     )
     assert proc.returncode == 2
-    assert b"Befehl 'status' kommt in Phase 7b." in proc.stdout
+    assert b"Befehl 'selftest' kommt in Phase 8." in proc.stdout
+
+
+def test_subprocess_status_empty_root(tmp_path):
+    proc = subprocess.run(
+        [sys.executable, "-m", "strategy_desk", "status", "--root", str(tmp_path)],
+        cwd=str(REPO), capture_output=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert b"keine Strategien" in proc.stdout

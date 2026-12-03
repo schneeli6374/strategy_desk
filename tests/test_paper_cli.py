@@ -55,8 +55,8 @@ def _install_fake_paper(monkeypatch, exit_code=0, calls=None, raise_on_call=Fals
 
 def test_paper_tick_no_longer_placeholder():
     assert "paper-tick" not in cli.PLACEHOLDERS
-    for n in ("kill", "unkill"):  # bleiben Platzhalter (Phase 7b)
-        assert cli.PLACEHOLDERS[n] == "7b"
+    for n in ("kill", "unkill"):  # seit Phase 7b umgesetzt (tests/test_promote.py)
+        assert n not in cli.PLACEHOLDERS
 
 
 @pytest.mark.parametrize("code,expected", [(0, 0), (1, 1)])
