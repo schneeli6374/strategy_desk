@@ -195,6 +195,16 @@ class PaperConfig:
 
 
 @dataclass
+class PromoConfig:
+    """SPEC §9: Promotion-Pfad lab -> paper -> match -> live_small -> full (+ retired)."""
+    paper_min_days: int = 14          # paper -> match fruehestens nach 14 Tagen Paper ...
+    paper_min_trades: int = 1         # ... mit geloggten Trades
+    match_min_drift_z: float = -2.0   # ... und Drift-z >= -2 (konsistent mit Walk-forward)
+    live_small_min_days: int = 28     # live_small -> full erst nach Wochen sauberer Ergebnisse
+    recheck_days: int = 7             # woechentlicher Re-Check (Gate 3 + 4)
+
+
+@dataclass
 class Config:
     paths: PathsConfig = field(default_factory=PathsConfig)
     net: NetConfig = field(default_factory=NetConfig)
@@ -206,6 +216,7 @@ class Config:
     gates: GateConfig = field(default_factory=GateConfig)
     research: ResearchConfig = field(default_factory=ResearchConfig)
     paper: PaperConfig = field(default_factory=PaperConfig)
+    promo: PromoConfig = field(default_factory=PromoConfig)
     # Platzhalter fuer spaetere Phasen (Flags laut SPEC §10 schon vorhanden)
     workers: int = 1
     train_days: int = 1460
@@ -294,6 +305,14 @@ class Config:
             val = getattr(pc, name)
             if isinstance(val, bool) or not isinstance(val, int) or val < 1:
                 raise ValueError("paper.%s muss eine ganze Zahl >= 1 sein" % name)
+        pr = self.promo
+        for name in ("paper_min_days", "paper_min_trades", "live_small_min_days", "recheck_days"):
+            val = getattr(pr, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError("promo.%s muss eine ganze Zahl >= 0 sein" % name)
+        if isinstance(pr.match_min_drift_z, bool) or not isinstance(pr.match_min_drift_z, (int, float)) \
+                or not math.isfinite(pr.match_min_drift_z):
+            raise ValueError("promo.match_min_drift_z muss eine endliche Zahl sein")
         if not 1 <= self.lab.months <= MAX_LAB_MONTHS:
             raise ValueError("--months muss zwischen 1 und %d liegen" % MAX_LAB_MONTHS)
         return self
