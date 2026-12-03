@@ -83,11 +83,11 @@ COMMANDS: Dict[str, tuple] = {
         ["status"],
     ),
     "kill": (
-        "Kill-Switch setzen: Datei state/KILL stoppt alles (Phase 7a)",
+        "Kill-Switch setzen: Datei state/KILL stoppt alles (Phase 7b; paper-tick prueft state/KILL schon jetzt)",
         ["kill"],
     ),
     "unkill": (
-        "Kill-Switch aufheben (Phase 7a)",
+        "Kill-Switch aufheben (Phase 7b)",
         ["unkill"],
     ),
     "selftest": (
