@@ -235,3 +235,24 @@ def test_cli_status_table_and_help(cfg, capsys):
     assert cli.main(["status", "-h"]) == 0
     h = capsys.readouterr().out
     assert "Beispiel" in h and "status" in h
+
+
+def test_status_equity_includes_archived_ledgers(tmp_path):
+    """Archivierte Ledger (Reaktivierung) behalten ihren realized_pnl in der Equity."""
+    import json
+    from strategy_desk import status as S, paper
+    from strategy_desk.config import Config
+    cfg = Config()
+    cfg.paths.root = tmp_path
+    arch = paper.archive_dir(cfg)
+    arch.mkdir(parents=True)
+    led = {"schema": 1, "id": "X|tsmom|n=5", "symbol": "X", "template": "tsmom", "tf": "4h",
+           "source": "synthetic", "status": "active", "stop": None, "params": {"n": 5},
+           "params_since_close_utc": None, "last_reopt_close_utc": None, "reopt_history": [],
+           "started_close_utc": None, "last_close_utc": "2026-01-01T00:00:00Z", "position": None,
+           "realized_pnl": 123.5, "fees_paid": 0.0, "funding_paid": 0.0, "trades": [], "events": [],
+           "unit_returns": [], "last_price": 100.0, "last_pos": 0, "prev_pos": 0, "entry_blocked": None}
+    (arch / (paper.ledger_path(cfg, led["id"]).stem + ".20260101T000000Z.json")).write_text(
+        json.dumps(led), encoding="utf-8")
+    res = S.collect_status(cfg)
+    assert res.equity == pytest.approx(cfg.paper.capital + 123.5)

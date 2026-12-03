@@ -74,7 +74,11 @@ neu an (sonst gaebe es an jeder Bar einen neuen Versuch).
 
 Buchhaltung (Invarianten, siehe Tests):
   Portfolio-Equity = capital + Summe(realized_pnl) + Summe(qty*(last_price - entry_price))
-  ueber ALLE Ledger - wird nie gespeichert, immer aus den Ledgern berechnet.
+  ueber ALLE Ledger in state/paper/ PLUS realized_pnl der archivierten Ledger in
+  state/paper/archive/ (promote lab -> paper verschiebt den alten, flachen Ledger dorthin -
+  sein Geld bleibt im Portfolio). Wird nie gespeichert, immer aus den Ledgern berechnet;
+  summiert mit math.fsum (exakt gerundet, unabhaengig von der Reihenfolge - Archivieren
+  aendert die Equity daher bitgenau nicht).
   realized_pnl = Summe(Trade-pnl) - (fees + funding der offenen Position);
   Trade-pnl = qty*(exit - entry) - fees(Ein+Aus) - funding.
   fees_paid = Summe(Trade-fees) + fees der offenen Position (funding_paid analog, signiert:
@@ -118,6 +122,7 @@ from .nightly import _plain, base_template, desk_path, load_desk
 
 __all__ = [
     "ACTIVE_STAGES",
+    "archive_dir",
     "JOURNAL_SCHEMA",
     "KILL_TEXT",
     "LEDGER_SCHEMA",
@@ -144,6 +149,7 @@ PORTFOLIO_SCHEMA = 1
 PAPER_DIRNAME = "paper"
 PORTFOLIO_FILENAME = "portfolio.json"
 JOURNAL_FILENAME = "journal.json"
+ARCHIVE_DIRNAME = "archive"
 JOURNAL_SCHEMA = 1
 _JOURNAL_REL_RE = re.compile(r"paper/[A-Za-z0-9_-][A-Za-z0-9._-]*\.json")
 ACTIVE_STAGES = ("paper", "match", "live_small", "full")
@@ -405,6 +411,25 @@ def _load_all_ledgers(cfg: Any) -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def archive_dir(cfg: Any) -> Path:
+    """Archiv alter Ledger (promote lab -> paper): state/paper/archive/."""
+    return paper_dir(cfg) / ARCHIVE_DIRNAME
+
+
+def _load_archived(cfg: Any) -> List[Dict[str, Any]]:
+    """Archivierte Ledger, nach Dateiname sortiert; kaputt oder mit offener Position -> DataError."""
+    adir = archive_dir(cfg)
+    out: List[Dict[str, Any]] = []
+    if not adir.is_dir():
+        return out
+    for path in sorted(adir.glob("*.json")):
+        led = _check_ledger(_read_json(path, "Archiv-Ledger"), path)
+        if led.get("position"):
+            raise _bad(path, "archivierter Ledger hat eine offene Position - seine PnL waere unbestimmt")
+        out.append(led)
+    return out
+
+
 def load_portfolio(cfg: Any) -> Optional[Dict[str, Any]]:
     """portfolio.json lesen; fehlt -> None; kaputt -> DataError."""
     path = portfolio_path(cfg)
@@ -544,14 +569,16 @@ def load_state(cfg: Any) -> Dict[str, Any]:
     abgebrochenen Tick; es wird zuerst vollstaendig angewendet und geloescht (kaputt ->
     DataError, nichts angewendet). Rueckgabe: {"desk", "ledgers" (ID -> Ledger, alle in
     state/paper/), "portfolio" (dict oder None), "journal_applied" (geschriebene Pfade),
-    "journal_tick_utc" (oder None), "journal_notes" (Hinweise, z. B. fehlende desk-ID)}.
+    "journal_tick_utc" (oder None), "journal_notes" (Hinweise, z. B. fehlende desk-ID),
+    "archived" (archivierte Ledger aus state/paper/archive/, nach Dateiname sortiert - fuer
+    portfolio_equity(..., archived=...) noetig)}.
     KILL wird hier NICHT geprueft (das macht run_tick vorher).
     """
     journal = _read_journal(cfg)
     applied, notes = _apply_journal(cfg, journal) if journal is not None else ([], [])
     return {"desk": load_desk(cfg), "ledgers": _load_all_ledgers(cfg), "portfolio": load_portfolio(cfg),
             "journal_applied": applied, "journal_tick_utc": journal["tick_utc"] if journal is not None else None,
-            "journal_notes": notes}
+            "journal_notes": notes, "archived": _load_archived(cfg)}
 
 
 def unrealized_pnl(ledger: Mapping[str, Any], price: Optional[float] = None) -> float:
@@ -569,20 +596,27 @@ def unrealized_pnl(ledger: Mapping[str, Any], price: Optional[float] = None) -> 
     return float(pos["qty"]) * (float(p) - float(pos["entry_price"]))
 
 
-def portfolio_equity(ledgers: Any, last_closes: Optional[Mapping[str, float]], capital: float) -> float:
+def portfolio_equity(ledgers: Any, last_closes: Optional[Mapping[str, float]], capital: float,
+                     archived: Optional[Iterable[Mapping[str, Any]]] = None) -> float:
     """Portfolio-Equity = capital + Summe(realized_pnl) + Summe(unrealisierte PnL).
 
-    ledgers: Liste oder dict ID -> Ledger (ALLE Ledger, auch gestoppte). last_closes:
-    ID -> letzter bekannter Close (fehlt/None -> last_price des Ledgers). Summiert in
-    sortierter ID-Reihenfolge (deterministisch).
+    ledgers: Liste oder dict ID -> Ledger (ALLE Ledger in state/paper/, auch gestoppte).
+    last_closes: ID -> letzter bekannter Close (fehlt/None -> last_price des Ledgers).
+    archived: archivierte Ledger (load_state(cfg)["archived"]) - zaehlen mit realized_pnl
+    (sie sind flach; offene Position -> DataError). math.fsum: exakt gerundet und
+    unabhaengig von der Reihenfolge (deterministisch).
     """
     items: Iterable[Mapping[str, Any]] = ledgers.values() if isinstance(ledgers, Mapping) else ledgers
     closes = last_closes or {}
-    total = float(capital)
-    for led in sorted(items, key=lambda x: str(x["id"])):
-        total += float(led["realized_pnl"])
-        total += unrealized_pnl(led, closes.get(led["id"]))
-    return total
+    terms = [float(capital)]
+    for led in items:
+        terms.append(float(led["realized_pnl"]))
+        terms.append(unrealized_pnl(led, closes.get(led["id"])))
+    for led in archived or []:
+        if led.get("position"):
+            raise DataError("archivierter Ledger %s hat eine offene Position" % led.get("id"))
+        terms.append(float(led["realized_pnl"]))
+    return math.fsum(terms)
 
 
 def _count_open(ledgers: Mapping[str, Mapping[str, Any]]) -> int:
@@ -895,7 +929,7 @@ def _day_lock(cfg: Any, t_ms: int, day: Any, ledgers: Dict[str, Dict[str, Any]],
 
 
 def _signal(cfg: Any, w: _Work, i: int, ledgers: Dict[str, Dict[str, Any]], day: Any, capital: float,
-            res: TickResult) -> None:
+            res: TickResult, archived: List[Dict[str, Any]]) -> None:
     """Schritt 3: Zielposition umsetzen (schliessen, Positionslimit, Groesse, eroeffnen)."""
     led = w.ledger
     pc = cfg.paper
@@ -937,7 +971,7 @@ def _signal(cfg: Any, w: _Work, i: int, ledgers: Dict[str, Dict[str, Any]], day:
                    "bleibt flat" % (txt, n_open, _side_txt(target), _price(price)), res)
             led["entry_blocked"] = "limit"
         return
-    equity = portfolio_equity(ledgers, None, capital)
+    equity = portfolio_equity(ledgers, None, capital, archived)
     notional = float(risk.position_notional(equity, pc))
     if not notional > 0.0:
         if led.get("entry_blocked") != "equity":
@@ -1107,6 +1141,7 @@ def _run(cfg: Any, res: TickResult, provider: BarsProvider, now_ms: int, say: Lo
     now_iso = _iso(now_ms)
     state = load_state(cfg)  # wendet ein offenes Journal eines abgebrochenen Commits zuerst an
     desk, ledgers, pf_old = state["desk"], state["ledgers"], state["portfolio"]
+    archived = state["archived"]  # realized_pnl archivierter Ledger bleibt Teil der Equity
     recovered: List[Path] = list(state["journal_applied"])
     if state["journal_tick_utc"] is not None:
         res.notes.append("offenes Journal des Ticks %s vollstaendig angewendet (%d Datei(en)) - der letzte "
@@ -1192,17 +1227,17 @@ def _run(cfg: Any, res: TickResult, provider: BarsProvider, now_ms: int, say: Lo
         g = h
         if not group:
             continue
-        eq_before = portfolio_equity(ledgers, None, capital)
+        eq_before = portfolio_equity(ledgers, None, capital, archived)
         for w, i in group:
             _mark(cfg, w, i)
-        eq_after = portfolio_equity(ledgers, None, capital)
+        eq_after = portfolio_equity(ledgers, None, capital, archived)
         day, newly = risk.day_step(day, _dt(t_ms), eq_before, eq_after, pc)
         if newly:
             _day_lock(cfg, t_ms, day, ledgers, by_id, res)
         for w, i in group:
             if w.mode == "active" and _reopt_due(w.ledger, t_ms, pc):
                 _reoptimize(cfg, w, w.ledger, i, res)
-            _signal(cfg, w, i, ledgers, day, capital, res)
+            _signal(cfg, w, i, ledgers, day, capital, res, archived)
         for w, i in group:
             if _unit_return(cfg, w, i) and w.mode == "active":
                 _drift_step(cfg, w, i, res, stops, alarms)
@@ -1258,7 +1293,7 @@ def _run(cfg: Any, res: TickResult, provider: BarsProvider, now_ms: int, say: Lo
     # --- Zusammenfassung
     res.strategies.extend(_summary(w) for w in works)
     res.strategies.sort(key=lambda s: s["id"])
-    res.equity = portfolio_equity(ledgers, None, capital)
+    res.equity = portfolio_equity(ledgers, None, capital, archived)
     res.open_positions = _count_open(ledgers)
     res.day = day.to_dict() if day is not None else None
     res.day_limit = day.start_equity * (1.0 - float(pc.max_daily_loss)) if day is not None else None

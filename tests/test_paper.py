@@ -672,6 +672,52 @@ def test_corrupt_files_raise_clear_error_and_are_not_overwritten(cfg):
     assert res.exit_code == 1 and "capital" in res.errors[0] and not path.exists()
 
 
+def _equity(cfg):
+    st = paper.load_state(cfg)
+    cap = st["portfolio"]["capital"]
+    return paper.portfolio_equity(st["ledgers"], None, cap, st["archived"]), st
+
+
+def test_archived_ledger_keeps_its_money_in_portfolio_equity(cfg):
+    from strategy_desk import promote
+
+    closes = [100.0] * 6 + [102.0, 104.0, 106.0, 105.0, 105.0, 105.0, 106.0, 108.0, 107.0]
+    sig = [0] * 6 + [1, 1, 0, 0, 0, 0, 1, 1, 1]
+    write_desk(cfg, [entry("s1", "BTC")])
+    prov = Provider({"BTC": make_bars(closes, sig)})
+    tick(cfg, prov, tc(5))
+    tick(cfg, prov, tc(9))
+    old = ledger(cfg, "s1")
+    assert old["position"] is None and old["realized_pnl"] > 0
+    desk = nightly.load_desk(cfg)  # recheck stuft nach lab herab, nightly bestaetigt danach neu
+    st = desk["strategies"]["s1"]
+    st["history"].append({"utc": iso(tc(9)), "from": "paper", "to": "lab", "reason": "recheck (Test)"})
+    st.update(stage="lab", stage_since_utc=iso(tc(9)), last_confirmed_utc=iso(tc(9) + timedelta(hours=1)))
+    nightly.save_desk(cfg, desk)
+    eq_before, _ = _equity(cfg)
+    assert eq_before == pytest.approx(cfg.paper.capital + old["realized_pnl"], **APPROX)
+    pres = promote.promote(cfg, "s1", now=tc(9) + timedelta(hours=2))
+    assert pres.ok and pres.archived and not paper.ledger_path(cfg, "s1").exists()
+    eq_after, state = _equity(cfg)
+    assert eq_after == eq_before and len(state["archived"]) == 1  # bitgenau gleich
+    assert state["archived"][0]["realized_pnl"] == old["realized_pnl"]
+    res = tick(cfg, prov, tc(11))  # frischer Ledger, kein Rueckwaertshandel
+    assert res.equity == eq_before and ledger(cfg, "s1")["trades"] == []
+    res = tick(cfg, prov, tc(14))
+    fresh = ledger(cfg, "s1")
+    assert fresh["position"] is not None
+    new_pnl = fresh["realized_pnl"] + paper.unrealized_pnl(fresh)
+    assert res.equity == pytest.approx(eq_before + new_pnl, **APPROX) and _equity(cfg)[0] == res.equity
+    # Groesse des neuen Einstiegs aus der Equity INKLUSIVE archiviertem Gewinn
+    assert fresh["position"]["notional"] == pytest.approx(0.10 * eq_before, **APPROX)
+    # Archiv mit offener Position -> klarer Fehler, nichts geraten
+    arch = paper.archive_dir(cfg) / "kaputt.20260101T000000Z.json"
+    arch.write_text(json.dumps(dict(old, position=fresh["position"])), encoding="utf-8")
+    with pytest.raises(DataError):
+        paper.load_state(cfg)
+    assert tick(cfg, prov, tc(14)).exit_code == 1
+
+
 def test_no_desk_is_clean_noop(cfg):
     res = tick(cfg, Provider({}), tc(5))
     assert res.exit_code == 0 and res.changed_files == [] and not paper.paper_dir(cfg).exists()

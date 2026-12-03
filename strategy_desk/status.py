@@ -221,7 +221,7 @@ def collect_status(cfg: Any, now: Optional[datetime] = None) -> StatusResult:
         notes.append("Ledger ohne desk.json-Eintrag (zaehlen zur Equity): %s" % ", ".join(_ascii(o) for o in orphans))
 
     return StatusResult(
-        now_utc=t.strftime(_ISO_FMT), capital=capital, equity=paper.portfolio_equity(ledgers, None, capital),
+        now_utc=t.strftime(_ISO_FMT), capital=capital, equity=paper.portfolio_equity(ledgers, None, capital, state.get("archived")),
         n_ledgers=len(ledgers), kill=kill, kill_info=_kill_info(cfg) if kill else "", day_lock=day_lock,
         day_lock_info=day_info, open_positions=sum(1 for led in ledgers.values() if led.get("position")),
         max_open=int(pc.max_open_positions), last_tick_utc=(pf or {}).get("last_tick_utc"),
