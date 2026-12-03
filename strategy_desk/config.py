@@ -178,6 +178,23 @@ class ResearchConfig:
 
 
 @dataclass
+class PaperConfig:
+    """SPEC §9: Paper-Engine, Risiko-Regeln (vor Aktivierung festgelegt), Drift-Kill."""
+    capital: float = 10000.0          # gemeinsames Paper-Kapital aller Strategien
+    risk_frac_capital: float = 0.10   # Anteil Kapital je Trade (10 %)
+    max_risk_per_trade: float = 0.01  # max. Risiko je Trade (1 % des Kapitals) ...
+    worst_case_move: float = 0.05     # ... bei angenommener 5 %-Worst-Case-Bewegung -> min(beides)
+    max_daily_loss: float = 0.03      # 3 %: Positionen schliessen, bis zum naechsten UTC-Tag flat
+    max_open_positions: int = 5       # ueber alle Strategien
+    reopt_days: int = 30              # Parameter alle 30 Tage neu optimieren
+    reopt_lookback_days: int = 1460   # Plateau-Mitte auf den letzten 4 Jahren
+    reopt_min_days: int = 365         # weniger Historie -> alte Parameter behalten (mit Hinweis)
+    drift_z_kill: float = -3.0        # Drift-Kill bei z < -3
+    drift_dd_factor: float = 1.5      # ... oder Paper-Drawdown > 1.5 x WF-Max-DD
+    drift_min_bars: int = 20          # z erst ab so vielen Paper-Bars auswerten
+
+
+@dataclass
 class Config:
     paths: PathsConfig = field(default_factory=PathsConfig)
     net: NetConfig = field(default_factory=NetConfig)
@@ -188,6 +205,7 @@ class Config:
     sweep: SweepConfig = field(default_factory=SweepConfig)
     gates: GateConfig = field(default_factory=GateConfig)
     research: ResearchConfig = field(default_factory=ResearchConfig)
+    paper: PaperConfig = field(default_factory=PaperConfig)
     # Platzhalter fuer spaetere Phasen (Flags laut SPEC §10 schon vorhanden)
     workers: int = 1
     train_days: int = 1460
@@ -259,6 +277,23 @@ class Config:
             raise ValueError("--train-days muss >= 1 sein")
         if self.perm2 < 1 or self.perm4 < 1:
             raise ValueError("--perm2/--perm4 muessen >= 1 sein")
+        pc = self.paper
+        for name in ("capital", "risk_frac_capital", "max_risk_per_trade", "worst_case_move",
+                     "max_daily_loss", "drift_z_kill", "drift_dd_factor"):
+            val = getattr(pc, name)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                raise ValueError("paper.%s muss eine endliche Zahl sein, nicht %r" % (name, val))
+        if pc.capital <= 0:
+            raise ValueError("paper.capital muss > 0 sein")
+        for name in ("risk_frac_capital", "max_risk_per_trade", "worst_case_move", "max_daily_loss"):
+            if not 0.0 < getattr(pc, name) <= 1.0:
+                raise ValueError("paper.%s muss in (0, 1] liegen" % name)
+        if pc.drift_z_kill >= 0 or pc.drift_dd_factor < 1.0:
+            raise ValueError("paper.drift_z_kill muss < 0 und paper.drift_dd_factor >= 1 sein")
+        for name in ("max_open_positions", "reopt_days", "reopt_lookback_days", "reopt_min_days", "drift_min_bars"):
+            val = getattr(pc, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                raise ValueError("paper.%s muss eine ganze Zahl >= 1 sein" % name)
         if not 1 <= self.lab.months <= MAX_LAB_MONTHS:
             raise ValueError("--months muss zwischen 1 und %d liegen" % MAX_LAB_MONTHS)
         return self

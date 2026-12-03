@@ -98,8 +98,8 @@ COMMANDS: Dict[str, tuple] = {
 # Platzhalter-Befehle -> Phase, in der sie umgesetzt werden
 PLACEHOLDERS: Dict[str, str] = {
     "paper-tick": "7a",
-    "kill": "7a",
-    "unkill": "7a",
+    "kill": "7b",
+    "unkill": "7b",
     "promote": "7b",
     "recheck": "7b",
     "status": "7b",

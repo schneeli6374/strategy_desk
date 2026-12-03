@@ -102,8 +102,9 @@ def test_placeholder_phases():
     assert "backtest" not in cli.PLACEHOLDERS  # seit Phase 2 umgesetzt
     assert "research" not in cli.PLACEHOLDERS  # seit Phase 4a/4b umgesetzt (Gate 1 -> 4)
     assert "nightly" not in cli.PLACEHOLDERS  # seit Phase 6 umgesetzt (tests/test_nightly.py)
-    for n in ("paper-tick", "kill", "unkill"):
-        assert cli.PLACEHOLDERS[n] == "7a"
+    assert cli.PLACEHOLDERS["paper-tick"] == "7a"
+    for n in ("kill", "unkill"):  # SPEC Anhang A: kill/unkill in Phase 7b
+        assert cli.PLACEHOLDERS[n] == "7b"
     for n in ("promote", "recheck", "status"):
         assert cli.PLACEHOLDERS[n] == "7b"
     assert cli.PLACEHOLDERS["selftest"] == "8"
