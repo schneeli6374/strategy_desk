@@ -2,7 +2,8 @@
 
 Phase 1 setzt `registry` und `fetch` um, Phase 2 den Lab-`backtest`, Phase 4a/4b
 `research` (Gate 1 -> 4 mit OOS-Nutzungszaehler), Phase 6 `nightly` (Ablauf in
-nightly.py, Ideen aus ideas.py, Scheduler-Hilfe aus scheduler.py); die uebrigen Befehle sind mit ihren
+nightly.py, Ideen aus ideas.py, Scheduler-Hilfe aus scheduler.py), Phase 7a `paper-tick` (Ablauf in
+paper.py, Drift-Kill in drift.py); die uebrigen Befehle sind mit ihren
 Flags schon angelegt und melden, in welcher Phase sie kommen (Exit-Code 2).
 
 Regeln (SPEC §0): Konsolenausgabe nur ASCII, Fehler als einzeilige Meldung
@@ -66,8 +67,8 @@ COMMANDS: Dict[str, tuple] = {
         ],
     ),
     "paper-tick": (
-        "Paper-Engine: neue geschlossene Bars verarbeiten (Phase 7a)",
-        ["paper-tick"],
+        "Paper-Engine: neue geschlossene Bars aller aktiven Strategien buchen (nur Paper)",
+        ["paper-tick", "paper-tick --scheduler"],
     ),
     "promote": (
         "Strategie eine Stufe hoeher setzen, nur mit --approve (Phase 7b)",
@@ -97,7 +98,6 @@ COMMANDS: Dict[str, tuple] = {
 
 # Platzhalter-Befehle -> Phase, in der sie umgesetzt werden
 PLACEHOLDERS: Dict[str, str] = {
-    "paper-tick": "7a",
     "kill": "7b",
     "unkill": "7b",
     "promote": "7b",
@@ -161,6 +161,22 @@ def _epilog(name: str) -> str:
 
 # Zusatz-Hinweise in der Hilfe einzelner Befehle (nach den Beispielen)
 COMMAND_NOTES: Dict[str, tuple] = {
+    "paper-tick": (
+        "Verarbeitet je aktiver Strategie aus state/desk.json (Stufe paper/match/live_small/full,",
+        "alle NUR als Paper gebucht - nie echte Orders) alle neuen geschlossenen Bars:",
+        "Fills zum Close inkl. Fee/Slippage, Funding, Risiko-Regeln (10 % je Trade, max. 1 %",
+        "Risiko bei 5 % Worst-Case, Tagesverlust 3 %, max. 5 offene Positionen), Re-Optimierung",
+        "alle 30 Tage (Plateau-Mitte, 4 Jahre) und Drift-Kill (z < -3 oder Drawdown > 1.5 x WF).",
+        "Ledger je Strategie unter state/paper/, Portfolio in state/paper/portfolio.json.",
+        "Idempotent: jede Bar wird genau einmal gebucht - mehrfach taeglich aufrufbar, ideal",
+        "stuendlich per Scheduler (--scheduler zeigt die Befehle, richtet nichts ein;",
+        "run_paper_tick.bat / run_paper_tick.sh schreiben ein Log nach logs/).",
+        "Neue Strategie: erster Tick legt den Ledger an, kein Rueckwaerts-Handel.",
+        "KILL: existiert state/KILL, wird nichts geladen, gebucht oder geschrieben (Alarm,",
+        "Exit-Code 0). Nach Entfernen der Datei holt der naechste Tick die verpassten Bars nach.",
+        "Exit-Code 0 = durchgelaufen (auch ohne aktive Strategien oder bei KILL), 1 = Fehler",
+        "(z. B. beschaedigte Ledger-/desk.json, Datenfehler).",
+    ),
     "research": (
         "Ablauf je Symbol x Template (Reihenfolge fest, Abbruch beim ersten Durchfall):",
         "Datenaufteilung (erste --train-days Tage = Entwicklungsfenster, Rest =",
@@ -416,7 +432,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_nightly)
 
     p = add("paper-tick", [root_p])
-    p.set_defaults(func=None)
+    g = p.add_argument_group("Paper-Tick")
+    g.add_argument("--scheduler", action="store_true",
+                   help="stuendliche Befehle fuer Windows-Aufgabenplanung und cron anzeigen "
+                        "(richtet nichts ein)")
+    p.set_defaults(func=cmd_paper_tick)
 
     p = add("promote", [root_p])
     p.add_argument("--strategy", default=None, metavar="NAME", help="Name der Strategie")
@@ -788,6 +808,25 @@ def _rebuild_outputs(path: str, run_id: Optional[str]) -> int:
     out("Neu erzeugt aus %s (nichts gerechnet)." % jsonl)
     _print_paths(views, shown)
     return EXIT_OK
+
+
+def cmd_paper_tick(args: argparse.Namespace, cfg: Config) -> int:
+    """Paper-Tick (SPEC 9): Ablauf in paper.run_tick; hier nur Flags und Ausgabe.
+
+    --scheduler rechnet nichts (Exit 0). Sonst Exit-Code aus dem Ergebnis: 0 = durchgelaufen
+    (auch ohne aktive Strategien und bei KILL), 1 = Fehler. Drift-/KILL-Alarme -> stderr.
+    """
+    if getattr(args, "scheduler", False):
+        from .config import project_root
+        from .scheduler import format_paper_scheduler_help
+
+        out(format_paper_scheduler_help(project_root()))  # Wrapper liegen im Paketordner
+        return EXIT_OK
+    from . import paper  # erst hier importieren (schneller Start, -h funktioniert immer)
+
+    res = paper.run_tick(cfg, log=out, alarm=err)
+    out(paper.format_tick(res))
+    return EXIT_ERROR if res.exit_code else EXIT_OK
 
 
 def cmd_placeholder(name: str) -> int:

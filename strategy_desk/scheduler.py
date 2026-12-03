@@ -95,3 +95,67 @@ def format_scheduler_help(project_dir: PathLike, time: str = DEFAULT_TIME) -> st
         "      (stdout+stderr, Kopf/Fuss mit Zeitstempel, Exit-Code).",
     ]
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Paper-Tick (Phase 7a): stuendlich
+# ---------------------------------------------------------------------------
+PAPER_TASK_NAME = "StrategyDesk PaperTick"
+PAPER_CRON_MINUTE = 5  # 5 Minuten nach voller Stunde: Kerzen sind dann sicher geschlossen
+
+
+def paper_windows_commands(project_dir: PathLike) -> List[str]:
+    """schtasks-Befehle (cmd.exe) fuer den stuendlichen Paper-Tick: Aufgabe anlegen
+    (/SC HOURLY, /F = ueberschreiben) und einmal sofort starten. Pfad in \\"...\\"."""
+    bat = _as_path(project_dir) / "run_paper_tick.bat"
+    tr = '"\\"' + str(bat) + '\\""'
+    return [
+        f'schtasks /Create /TN "{PAPER_TASK_NAME}" /TR {tr} /SC HOURLY /F',
+        f'schtasks /Run /TN "{PAPER_TASK_NAME}"',
+    ]
+
+
+def paper_cron_line(project_dir: PathLike) -> str:
+    """crontab-Zeile: stuendlich um hh:05 (% wird als \\% maskiert)."""
+    quoted = _sh_quote(str(_as_path(project_dir))).replace("%", "\\%")
+    return f"{PAPER_CRON_MINUTE} * * * * cd {quoted} && sh run_paper_tick.sh >/dev/null 2>&1"
+
+
+def format_paper_scheduler_help(project_dir: PathLike) -> str:
+    """Hilfeseite (ASCII, abgesehen vom Pfad) fuer den stuendlichen Paper-Tick."""
+    root = _as_path(project_dir)
+    win = paper_windows_commands(root)
+    cron = paper_cron_line(root)
+    ashell = f"cd {_sh_quote(str(root))} && sh run_paper_tick.sh"
+    logs = root / "logs"
+    lines = [
+        "Paper-Tick planen (SPEC 9) - stuendlich",
+        "=" * 50,
+        "Hinweis: Dieser Befehl fuehrt nichts aus - Befehle selbst kopieren.",
+        "paper-tick ist idempotent: jede geschlossene Bar wird genau einmal gebucht.",
+        "Stuendlich (oder oefter/seltener) ist daher unkritisch; verpasste Laeufe",
+        "(PC aus, Ruhezustand) holt der naechste Tick nach.",
+        "Kill-Schalter: existiert state/KILL, bucht paper-tick nichts (Exit-Code 0).",
+        "",
+        "1) Windows (Task Scheduler), in cmd.exe ausfuehren:",
+        f"   {win[0]}",
+        "   Sofort testen:",
+        f"   {win[1]}",
+        f'   Entfernen: schtasks /Delete /TN "{PAPER_TASK_NAME}" /F',
+        "   - Laeuft nur, wenn der PC an ist (Standard: nur bei Anmeldung).",
+        "   - Anderer Python: Umgebungsvariable STRATEGY_DESK_PYTHON auf python.exe setzen.",
+        "",
+        "2) Linux/macOS (cron), mit 'crontab -e' diese Zeile eintragen:",
+        f"   {cron}",
+        "   - cron hat einen kurzen PATH: ggf. STRATEGY_DESK_PYTHON=/pfad/zu/python3",
+        "     vor 'sh run_paper_tick.sh' setzen.",
+        "",
+        "3) iPad (a-Shell): a-Shell hat kein cron.",
+        "   In der iOS-App 'Kurzbefehle' eine Automation (z. B. mehrmals taeglich) mit dem",
+        "   a-Shell-Kurzbefehl (Execute Command) und diesem Befehl anlegen:",
+        f"   {ashell}",
+        "",
+        f"Logs: {logs / 'paper_tick_<YYYY-MM-DD>.log'}",
+        "      (stdout+stderr, Kopf/Fuss mit Zeitstempel, Exit-Code).",
+    ]
+    return "\n".join(lines)
