@@ -766,3 +766,20 @@ def test_default_provider_uses_entry_source_on_cfg_copy(cfg):
     led = ledger(cfg, "syn")
     assert led["last_close_utc"] == "2026-01-01T00:00:00Z" and led["source"] == "synthetic"
     assert cfg.data.source == "binance_perp" and cfg.data.cache_hours == 12.0  # Original unveraendert
+
+
+def test_default_provider_uses_synthetic_params_from_desk(monkeypatch):
+    """Synthetische Strategien: paper-tick/recheck laden dieselben Daten wie der Nachtlauf."""
+    from strategy_desk import data as D, paper as P
+    from strategy_desk.config import Config
+    seen = {}
+
+    def fake_load(sym, cfg, now_ms=None):
+        seen.update(edge=cfg.data.synthetic_edge, seed=cfg.data.synthetic_seed, bars=cfg.data.synthetic_bars,
+                    source=cfg.data.source)
+        return "bars"
+
+    monkeypatch.setattr(D, "load_bars", fake_load)
+    st = {"symbol": "BTC", "source": "synthetic", "tf": "4h", "synthetic": {"edge": 0.5, "seed": 7, "bars": 3000}}
+    assert P._default_provider(0)(st, Config()) == "bars"
+    assert seen == {"edge": 0.5, "seed": 7, "bars": 3000, "source": "synthetic"}

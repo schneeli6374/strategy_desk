@@ -623,6 +623,12 @@ def run_nightly(
         existed = desk_path(cfg).exists()
         res.desk_changes = update_desk(desk, res.results, res.run_id, clock(), allow_nonspec,
                                        res.spec_warnings, ideas=ideas_by_id, log=lambda m: say("  " + m))
+        # synthetische Daten reproduzierbar machen: paper-tick/recheck brauchen dieselben Parameter
+        for sid in res.desk_changes:
+            st = desk.get("strategies", {}).get(sid)
+            if isinstance(st, dict) and st.get("source") == "synthetic":
+                st["synthetic"] = {"edge": cfg.data.synthetic_edge, "seed": int(cfg.data.synthetic_seed),
+                                   "bars": int(cfg.data.synthetic_bars)}
         if survivors and res.spec_warnings and not allow_nonspec:
             res.survivors_blocked = len(survivors)
         if res.desk_changes or not existed:

@@ -795,6 +795,15 @@ def _default_provider(now_ms: int) -> BarsProvider:
             c.data.source = str(st["source"])
         if st.get("tf"):
             c.data.tf = str(st["tf"])
+        syn = st.get("synthetic")
+        if c.data.source == "synthetic" and isinstance(syn, Mapping):
+            # gleiche synthetische Daten wie im Nachtlauf (Edge/Seed/Laenge aus desk.json)
+            if syn.get("edge") is not None:
+                c.data.synthetic_edge = float(syn["edge"])
+            if syn.get("seed") is not None:
+                c.data.synthetic_seed = int(syn["seed"])
+            if syn.get("bars") is not None:
+                c.data.synthetic_bars = int(syn["bars"])
         # Cache immer als abgelaufen behandeln -> inkrementell ab der letzten Kerze nachladen;
         # sonst saehe ein stuendlicher Tick bis zu cache_hours (12 h) lang keine neuen Bars.
         c.data.cache_hours = 0.0
