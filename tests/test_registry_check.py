@@ -76,3 +76,21 @@ def test_set_registry_check_false_parses(tmp_path):
     cfg = _cfg(tmp_path)
     apply_overrides(cfg, ["registry.check=false"])
     assert cfg.registry.check is False
+
+
+def test_fetch_warns_but_still_loads(tmp_path, monkeypatch, capsys):
+    from strategy_desk import data
+    from strategy_desk.data import Bars, make_synthetic
+
+    _save(_cfg(tmp_path), [{"hl": "BTC", "binance": "BTCUSDT"}])
+    calls = []
+
+    def load_bars(sym, cfg, **kw):
+        calls.append(sym)
+        return Bars(make_synthetic("4h", 50, 1, None), sym.upper(), "4h", "binance_perp")
+
+    monkeypatch.setattr(data, "load_bars", load_bars)
+    code = cli.main(["fetch", "--symbols", "DOGE", "BTC", "--root", str(tmp_path)])
+    cap = capsys.readouterr()
+    assert code == 0 and calls == ["DOGE", "BTC"]
+    assert "WARNUNG DOGE" in cap.err and "WARNUNG BTC" not in cap.err

@@ -143,7 +143,7 @@ Win-Rate, Sharpe, Profit Factor, geschlossene Trades, gezahlte Fees. Optionen: `
 `--capital` (1000), `--leverage` (2), `--size` (0.95 des freien Kapitals), `--months` (letzte 12 Monate).
 
 ```
-python -m strategy_desk backtest --symbols BTC --tf 4h --strategy ema_cross --params fast=20 mult=3
+python -m strategy_desk backtest --symbols BTC --tf 4h --strategy ema_cross --params fast=20 mult=2.5
 ```
 
 Templates und Parameter-Gitter (aus `backtest -h`):
@@ -240,8 +240,11 @@ python -m strategy_desk unkill
 
 ### selftest – Selbsttest
 
-Die 6 Pflichttests aus SPEC §11 ohne pytest und ohne Netz (auch auf dem iPad in a-Shell). Standard mit
-reduzierten Permutationen (wenige Minuten), `--full` mit der vollen Version.
+Die 6 Pflichttests aus SPEC §11 ohne pytest und ohne Netz (auch auf dem iPad in a-Shell): Kausalität,
+Permutations-Invarianten, Buchhaltung, Null-Test, Plant-Test, Walk-forward-Folds. Läuft nur im Speicher
+mit festen Seeds. Standard reduziert (Null-Test 40 Läufe × 99 Permutationen, Plant-Test 6 × 99; am PC
+etwa 15 s), `--full` mit 60 × 199 bzw. 12 × 199 (am PC unter 1 Minute, auf dem iPad mehrere Minuten).
+Ausgabe je Test `[OK]` oder `[FEHLT]`, am Ende `6/6 bestanden`; Exit-Code 0 = alle bestanden, sonst 1.
 
 ```
 python -m strategy_desk selftest

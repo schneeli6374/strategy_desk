@@ -3,8 +3,10 @@
 Phase 1 setzt `registry` und `fetch` um, Phase 2 den Lab-`backtest`, Phase 4a/4b
 `research` (Gate 1 -> 4 mit OOS-Nutzungszaehler), Phase 6 `nightly` (Ablauf in
 nightly.py, Ideen aus ideas.py, Scheduler-Hilfe aus scheduler.py), Phase 7a `paper-tick` (Ablauf in
-paper.py, Drift-Kill in drift.py); die uebrigen Befehle sind mit ihren
-Flags schon angelegt und melden, in welcher Phase sie kommen (Exit-Code 2).
+paper.py, Drift-Kill in drift.py), Phase 7b promote/recheck/status/kill/unkill und Phase 8
+`selftest` (die 6 Pflichttests aus SPEC §11 ohne pytest, Ablauf in selftest.py). Alle
+Befehle sind umgesetzt; der Platzhalter-Mechanismus (PLACEHOLDERS, Exit-Code 2) bleibt fuer
+kuenftige Befehle erhalten und ist derzeit leer.
 
 Regeln (SPEC §0): Konsolenausgabe nur ASCII, Fehler als einzeilige Meldung
 ohne Traceback (Exit-Code 1). data.py und registry.py werden erst innerhalb der
@@ -42,7 +44,7 @@ COMMANDS: Dict[str, tuple] = {
     "backtest": (
         "Lab-Backtest einer Strategie (Equity mit Fees, Slippage, Funding)",
         [
-            "backtest --symbols BTC --tf 4h --strategy ema_cross --params fast=20 mult=3",
+            "backtest --symbols BTC --tf 4h --strategy ema_cross --params fast=20 mult=2.5",
             "backtest --symbols ETH --tf 4h --strategy donchian --params n=55",
             "backtest --source synthetic --synthetic 0.5 --strategy tsmom --params n=50",
             "backtest --symbols BTC --tf 4h --strategy hold --capital 1000 --leverage 2",
@@ -95,15 +97,13 @@ COMMANDS: Dict[str, tuple] = {
         ["unkill"],
     ),
     "selftest": (
-        "Selbsttest (Phase 8)",
+        "Selbsttest: die 6 Pflichttests aus SPEC 11 (Kausalitaet ... Walk-forward), ohne pytest",
         ["selftest", "selftest --full"],
     ),
 }
 
-# Platzhalter-Befehle -> Phase, in der sie umgesetzt werden
-PLACEHOLDERS: Dict[str, str] = {
-    "selftest": "8",
-}
+# Platzhalter-Befehle -> Phase, in der sie umgesetzt werden (seit Phase 8 leer)
+PLACEHOLDERS: Dict[str, str] = {}
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -160,6 +160,16 @@ def _epilog(name: str) -> str:
 
 # Zusatz-Hinweise in der Hilfe einzelner Befehle (nach den Beispielen)
 COMMAND_NOTES: Dict[str, tuple] = {
+    "selftest": (
+        "Laeuft ohne pytest (auch iPad/a-Shell), offline, nur im Speicher, feste Seeds.",
+        "Prueft: 1 Kausalitaet (jedes Template), 2 Permutations-Invarianten, 3 Buchhaltung",
+        "(Long = ln(End/Start)), 4 Null-Test (Gate 2 auf reinem Zufall: keine systematisch",
+        "kleinen p-Werte), 5 Plant-Test (eingepflanzter Trend besteht Gate 2), 6 Walk-forward",
+        "(Folds ohne Ueberlappung, keine OOS-Daten in der Parameterwahl).",
+        "Standard: reduzierte Permutationen (40 x 99 bzw. 6 x 99), meist unter 1 Minute;",
+        "--full: 60 x 199 bzw. 12 x 199, dauert deutlich laenger.",
+        "Ausgabe je Test [OK]/[FEHLT], am Ende 'N/6 bestanden'. Exit-Code 0 = alle bestanden, 1 = sonst.",
+    ),
     "recheck": (
         "Rechnet fuer jede aktive Strategie (paper/match/live_small/full) Gate 3 + Gate 4 auf den",
         "neuesten Daten neu (gleiche Funktionen/Config wie research, Teil-Gitter aus idea.axes).",
@@ -328,7 +338,7 @@ def _root_parent() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument(
         "--root", default=None, metavar="ORDNER",
-        help="Projektordner fuer data/ state/ results/ logs/ (Standard: Ordner des Pakets)",
+        help="Projektordner fuer data/ state/ results/ logs/ (Standard: Repo-Ordner, der strategy_desk/ enthaelt)",
     )
     p.add_argument(
         "--set", dest="set", action="append", default=None, metavar="FELD=WERT",
@@ -497,8 +507,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("selftest", [root_p])
     p.add_argument("--full", action="store_true",
-                   help="vollstaendiger Selbsttest inkl. langsamer Pruefungen")
-    p.set_defaults(func=None)
+                   help="volle Version: mehr Seeds und Permutationen fuer Null-/Plant-Test "
+                        "(dauert deutlich laenger)")
+    p.set_defaults(func=cmd_selftest)
 
     return parser
 
@@ -513,11 +524,15 @@ def _fmt_time(ts) -> str:
 
 
 def cmd_fetch(args: argparse.Namespace, cfg: Config) -> int:
-    from . import data
+    from . import data, registry
     from .net import DataError
 
     failed = 0
     for sym in cfg.data.symbols:
+        try:
+            registry.require_tradable(sym, cfg)  # SPEC §2: nur Warnung, Laden bleibt erlaubt
+        except DataError as exc:
+            err("WARNUNG %s: %s" % (sym, exc))
         try:
             bars = data.load_bars(sym, cfg)
         except DataError as exc:
@@ -923,6 +938,17 @@ def cmd_recheck(args: argparse.Namespace, cfg: Config) -> int:
     res = recheck.run_recheck(cfg, getattr(args, "strategy", None), log=out)
     out(recheck.format_recheck(res))
     return EXIT_ERROR if res.exit_code else EXIT_OK
+
+
+def cmd_selftest(args: argparse.Namespace, cfg: Config) -> int:
+    """selftest: die 6 Pflichttests (SPEC §11) aus selftest.py; Exit 0 = alle bestanden, sonst 1.
+
+    Laeuft im Speicher mit festen Seeds (unabhaengig von --root/--set), ohne pytest und ohne Netz.
+    """
+    from . import selftest  # erst hier importieren (schneller Start)
+
+    res = selftest.run_selftest(full=bool(getattr(args, "full", False)), log=out)
+    return EXIT_OK if res.passed else EXIT_ERROR
 
 
 def cmd_placeholder(name: str) -> int:

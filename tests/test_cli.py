@@ -90,12 +90,13 @@ def test_invalid_choice_exit_2(capsys):
 
 # ---------------------------------------------------------------- Platzhalter
 
-@pytest.mark.parametrize("name,phase", sorted(cli.PLACEHOLDERS.items()))
-def test_placeholder_message_and_exit_code(name, phase, capsys):
-    assert cli.main([name]) == 2
+def test_placeholder_mechanism_still_works(monkeypatch, capsys, tmp_path):
+    """Seit Phase 8 ist PLACEHOLDERS leer; der Mechanismus (Meldung, Exit 2) bleibt nutzbar."""
+    monkeypatch.setitem(cli.PLACEHOLDERS, "status", "9")
+    assert cli.main(["status", "--root", str(tmp_path)]) == 2
     text = capsys.readouterr().out
     _ascii(text)
-    assert "Befehl '%s' kommt in Phase %s." % (name, phase) in text
+    assert "Befehl 'status' kommt in Phase 9." in text
 
 
 def test_placeholder_phases():
@@ -107,12 +108,41 @@ def test_placeholder_phases():
         assert n not in cli.PLACEHOLDERS
     assert "recheck" not in cli.PLACEHOLDERS  # seit Phase 7b umgesetzt (tests/test_recheck.py)
     assert "status" not in cli.PLACEHOLDERS  # seit Phase 7b umgesetzt (tests/test_status.py)
-    assert cli.PLACEHOLDERS["selftest"] == "8"
+    assert "selftest" not in cli.PLACEHOLDERS  # seit Phase 8 umgesetzt (tests/test_selftest.py)
+    assert cli.PLACEHOLDERS == {}  # alle Befehle aus SPEC §10 umgesetzt
 
 
-def test_placeholder_flags_exist(capsys):
-    assert cli.main(["selftest", "--full"]) == 2
-    assert "kommt in Phase" in capsys.readouterr().out
+def test_selftest_flags_and_help(capsys):
+    args = cli.build_parser().parse_args(["selftest", "--full"])
+    assert args.full is True and args.func is cli.cmd_selftest
+    assert cli.build_parser().parse_args(["selftest"]).full is False
+    assert cli.main(["selftest", "-h"]) == 0
+    text = capsys.readouterr().out
+    _ascii(text)
+    assert "python -m strategy_desk selftest" in text
+    assert "python -m strategy_desk selftest --full" in text
+    assert "ohne pytest" in text and "a-Shell" in text
+    assert "kommt in Phase" not in text
+
+
+def test_selftest_dispatch_exit_codes(monkeypatch, capsys):
+    """cmd_selftest reicht --full durch und setzt den Exit-Code aus dem Ergebnis (0/1)."""
+    from strategy_desk import selftest
+
+    calls = []
+
+    def fake(full=False, log=print, seed=selftest.SEED):
+        calls.append(full)
+        log("fake %s" % full)
+        res = selftest.SelftestResult(full=full)
+        res.checks.append(selftest.CheckResult(1, "X", not full, 0.0, "d"))
+        return res
+
+    monkeypatch.setattr(selftest, "run_selftest", fake)
+    assert cli.main(["selftest"]) == 0
+    assert cli.main(["selftest", "--full"]) == 1
+    assert calls == [False, True]
+    assert "fake False" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------- backtest (lab gefakt)
@@ -209,7 +239,7 @@ def test_backtest_help_lists_templates(capsys):
     assert "fast: 5 8 10 13 15 20 25 30 40 50 (Standard 20" in text
     assert "mult: 1.5 2.0 2.5 3.0 4.0 5.0 (Standard 2.5" in text
     assert "n: 10 15 20 30 40 55 70 90 120 150 (Standard 55" in text
-    for ex in ("backtest --symbols BTC --tf 4h --strategy ema_cross --params fast=20 mult=3",
+    for ex in ("backtest --symbols BTC --tf 4h --strategy ema_cross --params fast=20 mult=2.5",
                "backtest --symbols ETH --tf 4h --strategy donchian --params n=55",
                "backtest --source synthetic --synthetic 0.5 --strategy tsmom --params n=50"):
         assert "python -m strategy_desk " + ex in text
@@ -725,13 +755,13 @@ def test_subprocess_main_help():
         assert name in text
 
 
-def test_subprocess_placeholder_exit_code():
+def test_subprocess_selftest_help_exit_0():
     proc = subprocess.run(
-        [sys.executable, "-m", "strategy_desk", "selftest"],
+        [sys.executable, "-m", "strategy_desk", "selftest", "-h"],
         cwd=str(REPO), capture_output=True, timeout=60,
     )
-    assert proc.returncode == 2
-    assert b"Befehl 'selftest' kommt in Phase 8." in proc.stdout
+    assert proc.returncode == 0, proc.stderr
+    assert b"selftest --full" in proc.stdout and b"kommt in Phase" not in proc.stdout
 
 
 def test_subprocess_status_empty_root(tmp_path):
