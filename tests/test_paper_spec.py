@@ -568,20 +568,70 @@ def _wf_for_z(target_z):
     return dict(LENIENT_WF, mean=mean, std=std, max_drawdown=10.0)
 
 
+def _first_kill(r_exp, wf, k_first, pc, lead_zero):
+    """Eigene Rechnung (Vertragsaenderung M2): erste Bar, an der drift.check greift.
+
+    Nach Bar k_first + j liegen die Returns r_exp[:j] vor (r[t] wird bei t+1 angehaengt),
+    optional mit fuehrendem r=0 der Init-Bar (Vertrag offen). -> (bar, z, dd) oder None.
+    """
+    for j in range(1, len(r_exp) + 1):
+        rr = np.concatenate([[0.0], r_exp[:j]]) if lead_zero else np.asarray(r_exp[:j])
+        z = own_z(rr, wf["mean"], wf["std"])
+        dd = own_dd(rr)
+        if (len(rr) >= pc.drift_min_bars and z < pc.drift_z_kill) or dd > pc.drift_dd_factor * wf["max_drawdown"]:
+            return k_first + j, z, dd
+    return None
+
+
 def test_drift_kill_z_below_minus_3(tmp_path, capfd):
     wf = _wf_for_z(-6.0)
     cfg, feed, res, r_exp = _drift_setup(tmp_path, wf, 49, stage="match")
     led = ledger(cfg, "d1")
     assert led["status"] == "stopped" and "d1" in res.stopped
-    zs = [own_z(r_exp, wf["mean"], wf["std"]), own_z(np.concatenate([[0.0], r_exp]), wf["mean"], wf["std"])]
-    assert any(led["stop"]["z"] == pytest.approx(z, rel=1e-9) for z in zs), (led["stop"], zs)
+    cands = [c for c in (_first_kill(r_exp, wf, 20, cfg.paper, lz) for lz in (False, True)) if c]
+    assert cands
+    stop = led["stop"]
+    assert any(T(stop["utc"]) == feed.t_close(b) and stop["z"] == pytest.approx(z, rel=1e-9)
+               for b, z, _ in cands), (stop, [(feed.t_close(b), z) for b, z, _ in cands])
+    b = next(b for b, z, _ in cands if T(stop["utc"]) == feed.t_close(b))
     assert led["position"] is None
+    pos = tsmom_pos(rw(60, 21))
+    if pos[b] != 0:                                  # Position zum Close DIESER Bar geschlossen
+        last = led["trades"][-1]
+        assert T(last["exit_close_utc"]) == feed.t_close(b) and last["exit_price"] == rw(60, 21)[b]
+        assert "Drift-Kill" in last["reason_exit"]
+    assert all(T(t["exit_close_utc"]) <= feed.t_close(b) for t in led["trades"])
     assert "DRIFT-KILL" in capfd.readouterr().err
     desk = nightly.load_desk(cfg)["strategies"]["d1"]
     assert desk["stage"] == "match"
     assert set(desk["paper_stopped"]) >= {"utc", "reason"}
     h = desk["history"][-1]
     assert h["from"] == "match" and h["to"] == "match" and h["reason"].startswith("drift-kill")
+
+
+def test_many_small_ticks_equal_one_big_tick_with_drift_kill(tmp_path):
+    wf = _wf_for_z(-6.0)
+    roots = {"big": [19, 49], "small": [19] + list(range(20, 50))}
+    cfgs = {}
+    for name, ks in roots.items():
+        cfg = make_cfg(tmp_path / name)
+        feed = Feed({"BTC": rw(60, 21), "ETH": rw(60, 22)})
+        write_desk(cfg, entry("d1", "BTC", wf=wf), entry("e2", "ETH"))
+        for k in ks:
+            tick(cfg, feed, k)
+        cfgs[name] = cfg
+    a, b = cfgs["big"], cfgs["small"]
+    assert ledger(a, "d1")["status"] == "stopped"
+    for sid in ("d1", "e2"):
+        assert ledger(a, sid) == ledger(b, sid), sid
+    pa, pb = portfolio(a), portfolio(b)
+    pa.pop("last_tick_utc", None)
+    pb.pop("last_tick_utc", None)
+    assert pa == pb
+    da, db = (nightly.load_desk(c)["strategies"]["d1"] for c in (a, b))
+    assert da["stage"] == db["stage"] == "paper"
+    assert da["paper_stopped"]["reason"] == db["paper_stopped"]["reason"]
+    assert [h["reason"] for h in da["history"]] == [h["reason"] for h in db["history"]]
 
 
 def test_no_drift_kill_when_z_positive_and_unit_returns_match_engine(tmp_path):
@@ -602,34 +652,36 @@ def test_no_z_kill_below_min_bars(tmp_path):
 
 def test_drift_kill_drawdown_over_1_5x_wf(tmp_path, capfd):
     cfg = make_cfg(tmp_path)
-    closes = [100.0 + i for i in range(10)] + [111.0, 112.0, 105.0, 104.0, 104.0, 103.0]
-    assert list(tsmom_pos(closes)[10:14]) == [1, 1, -1, -1]
+    closes = [100.0 + i for i in range(10)] + [111.0, 112.0, 108.0, 109.0, 110.0, 111.0]
+    pos = tsmom_pos(closes)
+    assert list(pos[10:14]) == [1, 1, 1, 1]
     feed = Feed({"BTC": closes})
     wf = dict(LENIENT_WF, max_drawdown=0.01)       # Schwelle 1.5 %, z-Regel greift nicht (n < 20)
     write_desk(cfg, entry("d2", wf=wf))
     tick(cfg, feed, 9)
-    res = tick(cfg, feed, 13)
-    pos = tsmom_pos(closes)
-    r_exp = engine.unit_returns(np.asarray(closes[10:14]), pos[10:14], cfg.engine, "4h")[:-1]
-    dd = own_dd(r_exp)
-    assert dd > 0.015
+    res = tick(cfg, feed, 14)
+    r_exp = engine.unit_returns(np.asarray(closes[10:15]), pos[10:15], cfg.engine, "4h")[:-1]
+    kill = _first_kill(r_exp, wf, 10, cfg.paper, False)
+    assert kill is not None and kill[0] == 12        # Drawdown erst nach Bar 12 > 1.5 %
+    assert _first_kill(r_exp, wf, 10, cfg.paper, True)[0] == 12
     led = ledger(cfg, "d2")
     assert led["status"] == "stopped" and "d2" in res.stopped
-    assert led["stop"]["dd"] == pytest.approx(dd, rel=1e-9)
-    assert led["position"] is None
+    assert T(led["stop"]["utc"]) == feed.t_close(12)
+    assert led["stop"]["dd"] == pytest.approx(kill[2], rel=1e-9)
+    assert led["position"] is None and len(led["trades"]) == 1
     last = led["trades"][-1]
-    assert last["side"] == -1 and last["exit_price"] == 104.0 and T(last["exit_close_utc"]) == feed.t_close(13)
+    assert (last["side"], last["entry_price"], last["exit_price"]) == (1, 111.0, 108.0)
+    assert T(last["exit_close_utc"]) == feed.t_close(12)
     assert "Drift-Kill" in last["reason_exit"]
     q = abs(last["qty"])
-    assert last["fees"] == pytest.approx(COST * q * 105.0 + COST * q * 104.0, rel=1e-9)
+    assert last["fees"] == pytest.approx(COST * q * 111.0 + COST * q * 108.0, rel=1e-9)
     err = capfd.readouterr().err
     assert "!!! DRIFT-KILL d2" in err and err.isascii()
     desk = nightly.load_desk(cfg)["strategies"]["d2"]
     assert desk["stage"] == "paper" and "paper_stopped" in desk
-    n_trades = len(led["trades"])
     tick(cfg, feed, 15)                              # gestoppt -> kein neuer Handel
     led = ledger(cfg, "d2")
-    assert led["status"] == "stopped" and led["position"] is None and len(led["trades"]) == n_trades
+    assert led["status"] == "stopped" and led["position"] is None and len(led["trades"]) == 1
     assert nightly.load_desk(cfg)["strategies"]["d2"]["stage"] == "paper"
 
 
@@ -693,6 +745,52 @@ def test_corrupt_ledger_raises_dataerror_and_is_not_overwritten(tmp_path):
         failed = True
     assert failed
     assert path.read_text(encoding="utf-8") == "{kaputt"
+
+
+def test_open_journal_is_applied_first_on_next_tick(tmp_path, monkeypatch):
+    """Vertragsaenderung M1: Absturz nach dem atomaren Journal-Schreiben (vor dem Anwenden)."""
+    import os
+    series = {"BTC": rw(60, 31), "ETH": rw(60, 32)}
+    ref = _run_ticks(tmp_path / "ref", [19, 45], series)          # sauberer Referenzlauf
+    cfg = _run_ticks(tmp_path / "b", [19], series)
+    paper_dir = tmp_path / "b" / "state" / "paper"
+    before = {sid: ledger_bytes(cfg, sid) for sid in ("a-btc", "b-eth")}
+    real = os.replace
+    seen = {"journal": False}
+
+    def crashing_replace(src, dst, *a, **kw):
+        if Path(dst).name == "journal.json":
+            real(src, dst, *a, **kw)
+            seen["journal"] = True
+            return None
+        if seen["journal"]:
+            raise OSError("simulierter Absturz nach dem Journal")
+        return real(src, dst, *a, **kw)
+
+    monkeypatch.setattr(os, "replace", crashing_replace)
+    try:
+        tick(cfg, Feed(series), 45)
+    except OSError:
+        pass
+    monkeypatch.setattr(os, "replace", real)
+    assert seen["journal"] and (paper_dir / "journal.json").exists(), "kein atomares Journal-Schreiben beobachtet"
+    assert {sid: ledger_bytes(cfg, sid) for sid in before} == before
+    # KILL: offenes Journal bleibt liegen, nichts aendert sich
+    kill = tmp_path / "b" / "state" / "KILL"
+    kill.write_text("", encoding="utf-8")
+    snap = snapshot(tmp_path / "b")
+    assert tick(cfg, Feed(series), 45).exit_code == 0
+    assert snapshot(tmp_path / "b") == snap
+    kill.unlink()
+    # naechster Tick: Provider liefert nur Bars bis 19 -> Stand 45 kann NUR aus dem Journal kommen
+    short = Feed({k: v[:20] for k, v in series.items()})
+    tick(cfg, short, 45)
+    for sid in ("a-btc", "b-eth"):
+        assert ledger(cfg, sid) == ledger(ref, sid), sid
+    pa, pb = portfolio(ref), portfolio(cfg)
+    pa.pop("last_tick_utc", None)
+    pb.pop("last_tick_utc", None)
+    assert pa == pb
 
 
 # ---------------------------------------------------------------------------

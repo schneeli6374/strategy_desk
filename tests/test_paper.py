@@ -154,6 +154,8 @@ def test_first_tick_creates_ledger_without_backtrading(cfg):
     res = tick(cfg, prov, tc(7))
     led = ledger(cfg, "s1")
     assert res.processed_bars == 2 and res.trades_opened == 1
+    assert any("verpasste Bars" in n and "nachgeholt" in n for n in res.notes)  # aus last_tick_utc abgeleitet
+    assert "kill_seen" not in json.loads(paper.portfolio_path(cfg).read_text())
     assert led["position"]["entry_close_utc"] == iso(tc(6)) and led["started_close_utc"] == iso(tc(6))
 
 
@@ -253,39 +255,154 @@ def test_idempotent_and_split_ticks_equal_one_tick(tmp_path):
     assert led == ledger(ca, "A|sigvol|k=1") and paper.load_ledger(ca, "fehlt") is None
 
 
-def test_partial_crash_while_writing_books_nothing_twice(tmp_path, monkeypatch):
-    clean, crash = make_cfg(tmp_path / "clean"), make_cfg(tmp_path / "crash")
-    pc, px = _two_strats(clean), _two_strats(crash)
-    for c, p in ((clean, pc), (crash, px)):
-        c.paper.max_open_positions = 5  # Strategien unabhaengig (Limit koppelt sonst ueber A's Endzustand)
-        tick(c, p, tc(5))
-    tick(clean, pc, tc(12))
+def _lock_scenario(cfg):
+    """1h-Bars: Einstieg 06:00, Sturz um 07:00 -> Tagesverlust-Sperre, danach Signal weiter long."""
+    cfg.paper.risk_frac_capital = cfg.paper.max_risk_per_trade = cfg.paper.worst_case_move = 0.5
+    write_desk(cfg, [entry("s1", "BTC", tf="1h")])
+    closes = [100.0] * 6 + [90.0, 91.0, 92.0, 93.0, 94.0, 95.0]
+    return Provider({"BTC": make_bars(closes, [0] * 5 + [1] * 7, tf="1h")}), (tc(4, 1), tc(6, 1), tc(9, 1))
+
+
+def _limit_scenario(cfg):
+    return _two_strats(cfg), (tc(5), tc(8), tc(12))
+
+
+def _state(cfg):
+    return snapshot(cfg.paths.state)
+
+
+def _crash_on_apply(monkeypatch, k, extra=None):
+    """_atomic_write: Aufruf 1 = Journal, danach Dateien; Absturz beim Anwenden der Datei k (0-basiert)."""
     real = paper._atomic_write
     calls = []
 
     def flaky(path, text):
-        calls.append(path)
-        if len(calls) == 2:
-            raise OSError("Platte voll (Test)")
+        calls.append(Path(path).name)
+        if len(calls) == k + 2:
+            raise OSError("Absturz beim Anwenden (Test)")
         real(path, text)
+        if extra is not None and len(calls) == 1:
+            extra()
 
     monkeypatch.setattr(paper, "_atomic_write", flaky)
-    res = tick(crash, px, tc(12))
-    assert res.exit_code == 1 and any("Schreibfehler" in e for e in res.errors)
+    return real, calls
+
+
+@pytest.mark.parametrize("scenario,k", [("lock", 0), ("lock", 1), ("limit", 0), ("limit", 1), ("limit", 2)])
+def test_crash_while_applying_journal_is_completed_bit_identical(tmp_path, monkeypatch, scenario, k):
+    make = _lock_scenario if scenario == "lock" else _limit_scenario
+    clean, crash = make_cfg(tmp_path / "clean"), make_cfg(tmp_path / "crash")
+    pc, (t_create, t_crash, t_next) = make(clean)
+    px, _ = make(crash)
+    for c, p in ((clean, pc), (crash, px)):
+        tick(c, p, t_create)
+    tick(clean, pc, t_crash)
+    real, calls = _crash_on_apply(monkeypatch, k)
+    res = tick(crash, px, t_crash)
     monkeypatch.setattr(paper, "_atomic_write", real)
-    a_after_crash = ledger(crash, "A|sigvol|k=1")
-    assert a_after_crash["last_close_utc"] == iso(tc(12))          # A schon geschrieben
-    assert ledger(crash, "B|sigvol|k=1")["last_close_utc"] == iso(tc(5))  # B nicht
-    res = tick(crash, px, tc(12))
-    assert res.exit_code == 0
-    assert ledger(crash, "A|sigvol|k=1") == a_after_crash  # A nicht erneut gebucht
-    b_crash, b_clean = ledger(crash, "B|sigvol|k=1"), ledger(clean, "B|sigvol|k=1")
-    times = [u["close_utc"] for u in b_crash["unit_returns"]]
-    assert len(times) == len(set(times)) == len(b_clean["unit_returns"])
-    key = lambda t: (t["entry_close_utc"], t["exit_close_utc"], t["side"])  # noqa: E731
-    assert [key(t) for t in b_crash["trades"]] == [key(t) for t in b_clean["trades"]]
-    assert b_crash["last_close_utc"] == iso(tc(12))
+    assert res.exit_code == 1 and any("Journal" in e for e in res.errors)
+    assert paper.journal_path(crash).exists() and calls[0] == "journal.json"
+    if scenario == "lock" and k == 1:  # Ledger angewendet, portfolio.json noch nicht
+        assert ledger(crash, "s1")["position"] is None
+        assert not (json.loads(paper.portfolio_path(crash).read_text())["day"] or {}).get("locked")
+    # naechster Tick wendet das Journal zuerst an -> bitgleich zum sauberen Lauf
+    res = tick(crash, px, t_crash)
+    assert res.exit_code == 0 and any("Journal" in n for n in res.notes) and not paper.journal_path(crash).exists()
+    assert _state(crash) == _state(clean)
+    for c, p in ((clean, pc), (crash, px)):
+        tick(c, p, t_next)
+    assert _state(crash) == _state(clean)
+    if scenario == "lock":  # Sperre blieb erhalten: kein Wiedereinstieg am selben UTC-Tag
+        led = ledger(crash, "s1")
+        assert led["position"] is None and len(led["trades"]) == 1
+        assert json.loads(paper.portfolio_path(crash).read_text())["day"]["locked"] is True
+    else:
+        assert any(e["type"] == "limit" for e in ledger(crash, "B|sigvol|k=1")["events"])
     check_invariants(crash)
+
+
+def test_kill_between_journal_and_apply_still_applies_everything(tmp_path, monkeypatch):
+    clean, other = make_cfg(tmp_path / "clean"), make_cfg(tmp_path / "other")
+    pc, (t_create, t_crash, _) = _limit_scenario(clean)
+    po, _ = _limit_scenario(other)
+    for c, p in ((clean, pc), (other, po)):
+        tick(c, p, t_create)
+        tick(c, p, t_crash)
+    # gleicher Lauf, aber KILL entsteht direkt nach dem Journal
+    third = make_cfg(tmp_path / "third")
+    p3, _ = _limit_scenario(third)
+    tick(third, p3, t_create)
+    kill = third.paths.state / "KILL"
+    real, calls = _crash_on_apply(monkeypatch, 99, extra=lambda: kill.write_text("x", encoding="utf-8"))
+    res = tick(third, p3, t_crash)
+    monkeypatch.setattr(paper, "_atomic_write", real)
+    assert not res.kill and res.exit_code == 0 and not paper.journal_path(third).exists()
+    state = _state(third)
+    state.pop("KILL")
+    assert state == _state(clean) == _state(other)
+    res = tick(third, p3, t_crash + timedelta(hours=8))
+    assert res.kill and res.processed_bars == 0
+
+
+def test_journal_patches_current_desk_instead_of_overwriting(cfg, monkeypatch):
+    wf = {"mean": 0.01, "std": 0.001, "max_drawdown": 0.0001}
+    write_desk(cfg, [entry("s1", "BTC", wf=wf)])
+    prov = Provider({"BTC": make_bars([100.0] * 12, [0] * 6 + [1] * 6)})
+    tick(cfg, prov, tc(5))
+    real, _ = _crash_on_apply(monkeypatch, 0)  # Absturz vor der ersten Datei: Journal bleibt liegen
+    res = tick(cfg, prov, tc(8))
+    monkeypatch.setattr(paper, "_atomic_write", real)
+    assert res.exit_code == 1 and res.stopped == ["s1"]
+    jtext = paper.journal_path(cfg).read_text(encoding="utf-8")
+    journal = json.loads(jtext)
+    assert "desk.json" not in journal["files"] and [x["id"] for x in journal["desk_patch"]] == ["s1"]
+    # dazwischen laeuft "nightly" und fuegt eine Strategie hinzu
+    desk = nightly.load_desk(cfg)
+    desk["strategies"]["NEW"] = entry("NEW", "ETH", stage="lab")
+    nightly.save_desk(cfg, desk)
+    st = paper.load_state(cfg)
+    assert not paper.journal_path(cfg).exists() and st["ledgers"]["s1"]["status"] == "stopped"
+    strategies_ = st["desk"]["strategies"]
+    assert "NEW" in strategies_ and strategies_["s1"]["paper_stopped"]["reason"]
+    assert strategies_["s1"]["stage"] == "paper" and len(strategies_["s1"]["history"]) == 1
+    after_once = snapshot(cfg.paths.state)
+    # dasselbe Journal noch einmal anwenden: nichts doppelt
+    paper.journal_path(cfg).write_text(jtext, encoding="utf-8")
+    paper.load_state(cfg)
+    assert snapshot(cfg.paths.state) == after_once
+    # ID fehlt inzwischen -> uebersprungen mit Hinweis, Rest wird angewendet
+    desk = nightly.load_desk(cfg)
+    del desk["strategies"]["s1"]
+    nightly.save_desk(cfg, desk)
+    paper.journal_path(cfg).write_text(jtext, encoding="utf-8")
+    st = paper.load_state(cfg)
+    assert "s1" not in st["desk"]["strategies"] and "NEW" in st["desk"]["strategies"]
+    assert any("s1" in n and "fehlt" in n for n in st["journal_notes"])
+    assert not paper.journal_path(cfg).exists()
+
+
+def test_corrupt_or_unsafe_journal_is_never_applied(cfg):
+    write_desk(cfg, [entry("s1", "BTC")])
+    prov = Provider({"BTC": make_bars([100.0] * 12, [0] * 6 + [1] * 6)})
+    tick(cfg, prov, tc(5))
+    jp = paper.journal_path(cfg)
+    for bad in ("{kaputt", json.dumps({"schema": 1, "tick_utc": "2026-01-02T00:00:00Z",
+                                       "files": {"../evil.json": "{}"}}),
+                json.dumps({"schema": 1, "tick_utc": "2026-01-02T00:00:00Z",
+                            "files": {"paper/portfolio.json": "{nicht json"}})):
+        jp.write_text(bad, encoding="utf-8")
+        before = snapshot(cfg.paths.root)
+        res = tick(cfg, prov, tc(8))
+        assert res.exit_code == 1 and "Journal" in res.errors[0] and snapshot(cfg.paths.root) == before
+        with pytest.raises(DataError):
+            paper.load_state(cfg)
+    # KILL hat Vorrang: ein offenes Journal bleibt dann unangetastet
+    jp.write_text(json.dumps({"schema": 1, "tick_utc": "2026-01-02T00:00:00Z", "files": {}}), encoding="utf-8")
+    (cfg.paths.state / "KILL").write_text("x", encoding="utf-8")
+    assert tick(cfg, prov, tc(8)).kill and jp.exists()
+    (cfg.paths.state / "KILL").unlink()
+    st = paper.load_state(cfg)
+    assert not jp.exists() and set(st["ledgers"]) == {"s1"} and st["portfolio"]["capital"] == cfg.paper.capital
 
 
 # ---------------------------------------------------------------------------
@@ -451,6 +568,8 @@ def test_drift_kill_stops_strategy_and_marks_desk(cfg):
     assert led["status"] == "stopped" and led["position"] is None
     assert led["trades"][-1]["reason_exit"].startswith("Drift-Kill:")
     assert led["stop"]["reason"] and led["stop"]["dd"] > 0 and led["events"][-1]["type"] == "drift_kill"
+    # je Bar geprueft: Kill an Bar 7 (erster Einheits-Return), Bar 8 wird nicht mehr gebucht
+    assert led["stop"]["utc"] == iso(tc(7)) == led["last_close_utc"] == led["trades"][-1]["exit_close_utc"]
     assert any("!!! DRIFT-KILL s1" in a for a in alarms)
     st = nightly.load_desk(cfg)["strategies"]["s1"]
     assert st["stage"] == "paper" and set(st["paper_stopped"]) == {"utc", "reason"}
@@ -463,6 +582,43 @@ def test_drift_kill_stops_strategy_and_marks_desk(cfg):
     res = tick(cfg, prov, tc(11))
     assert prov.calls == ["s2"] and paper.ledger_path(cfg, "s1").read_bytes() == before
     assert "GESTOPPT" in paper.format_tick(res)
+
+
+def test_drift_kill_per_bar_hourly_ticks_equal_one_catch_up_tick(tmp_path):
+    """Reviewer-Szenario: long, 25 Bars -1 %, dann +2 %; WF mean 0, std 0.01 -> Kill bei n = 20."""
+    wf = {"mean": 0.0, "std": 0.01}
+    closes = [100.0] * 6 + [100.0 * 0.99 ** k for k in range(1, 26)]
+    closes += [closes[-1] * 1.02 ** k for k in range(1, 16)]
+    n = len(closes)
+    runs = {}
+    for name in ("hourly", "catchup"):
+        c = make_cfg(tmp_path / name)
+        write_desk(c, [entry("s1", "BTC", tf="1h", wf=wf)])
+        prov = Provider({"BTC": make_bars(closes, [0] * 6 + [1] * (n - 6), tf="1h")})
+        tick(c, prov, tc(5, 1))
+        alarms, stopped_at = [], []
+        for i in (range(6, n) if name == "hourly" else [n - 1]):
+            if tick(c, prov, tc(i, 1), alarms).stopped:
+                stopped_at.append(i)
+        runs[name] = (c, alarms, stopped_at)
+    ch, cc = runs["hourly"][0], runs["catchup"][0]
+    assert paper.ledger_path(ch, "s1").read_bytes() == paper.ledger_path(cc, "s1").read_bytes()
+    led = ledger(ch, "s1")
+    assert led["status"] == "stopped" and led["position"] is None and len(led["unit_returns"]) == 20
+    assert led["stop"]["utc"] == led["last_close_utc"] == led["trades"][-1]["exit_close_utc"] == iso(tc(26, 1))
+    assert led["stop"]["z"] < -3.0 and led["realized_pnl"] == ledger(cc, "s1")["realized_pnl"] < 0
+    assert runs["hourly"][2] == [26] and runs["catchup"][2] == [n - 1]
+    assert all(len(r[1]) == 1 and "!!! DRIFT-KILL s1" in r[1][0] for r in runs.values())
+    pf_h, pf_c = (json.loads(paper.portfolio_path(c).read_text()) for c in (ch, cc))
+    assert pf_h["day"] == pf_c["day"]
+
+    def no_tick_times(e):
+        e = dict(e, paper_stopped={k: v for k, v in e["paper_stopped"].items() if k != "utc"})
+        e["history"] = [{k: v for k, v in h.items() if k != "utc"} for h in e["history"]]
+        return e
+
+    eh, ec = (nightly.load_desk(c)["strategies"]["s1"] for c in (ch, cc))
+    assert no_tick_times(eh) == no_tick_times(ec) and eh["stage"] == "paper"
 
 
 def test_inactive_stages_ignored_and_retired_position_is_closed(cfg):

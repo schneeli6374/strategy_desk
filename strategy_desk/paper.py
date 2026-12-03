@@ -8,7 +8,10 @@ Ablauf eines Ticks (run_tick), mehrfach taeglich aufrufbar und idempotent:
   1. KILL: existiert state/KILL, bricht der Tick SOFORT ab - nichts wird geladen oder
      geschrieben, Exit-Code 0. Nach Entfernen der Datei holt der naechste Tick die
      verpassten Bars nach (wie nach einem ausgeschalteten PC).
-  2. desk.json laden. AKTIV = Stufe paper/match/live_small/full. Ledger mit Status
+  2. Liegt state/paper/journal.json (Commit eines frueheren Ticks, beim Anwenden
+     abgebrochen) vor, wird es zuerst vollstaendig angewendet und geloescht (load_state).
+     Kaputtes Journal -> DataError, nichts angewendet, nie still verworfen.
+     desk.json laden. AKTIV = Stufe paper/match/live_small/full. Ledger mit Status
      "stopped" (Drift-Kill) werden nicht mehr gebucht. Ein Ledger mit offener Position,
      dessen Strategie nicht (mehr) aktiv ist (Stufe lab/retired oder Eintrag fehlt), wird
      nur noch glattgestellt (Ziel 0 an der naechsten Bar), damit keine Position haengt.
@@ -35,14 +38,32 @@ Ablauf eines Ticks (run_tick), mehrfach taeglich aufrufbar und idempotent:
           qty = side*notional/close, Kosten cost_per_side*notional.
        d) Einheits-Return fuer den Drift-Kill: r[t-1] = drift.unit_return_step(...) mit
           der TATSAECHLICHEN Paper-Position (gleiche Formel wie engine.unit_returns).
-  7. Drift-Kill je aktive Strategie (drift.check) nach allen Bars: Position zum letzten
-     Close schliessen, Ledger "stopped", desk.json paper_stopped + history (Stufe bleibt),
-     deutlicher Alarm auf stderr.
-  8. KILL erneut pruefen (auch vor jeder einzelnen Datei), dann schreiben: alle
-     geaenderten Ledger, danach portfolio.json, ggf. desk.json. Jede Datei atomar
-     (temp-Datei im selben Ordner + fsync + os.replace) und nur, wenn sich ihr Inhalt
-     aendert. Jeder Ledger hat sein eigenes last_close_utc: ein wiederholter Tick nach
-     einem Teilabsturz bucht keine Bar doppelt.
+       e) Drift-Kill JE BAR: wurde ein Einheits-Return angehaengt, sofort
+          drift.check(unit_returns bisher, wf, cfg.paper). Kill -> Position zum Close
+          DIESER Bar schliessen (mit Kosten), Ledger "stopped" (stop.utc = Bar-Close),
+          Ereignis; desk.json paper_stopped + history (Stufe bleibt). Danach handelt die
+          Strategie nicht mehr (auch nicht im selben Tick). So ergeben viele kleine Ticks
+          und ein grosser Nachhol-Tick dieselben Ledger - auch mit Drift-Kill.
+  7. Commit: KILL genau EINMAL vor der Schreibphase pruefen (KILL -> nichts schreiben,
+     Exit 0). Dann alle geaenderten Paper-Dateien (Ledger, portfolio.json) plus einen
+     desk.json-PATCH als EIN Objekt {"schema":1,"tick_utc":...,"files":{relpfad: inhalt},
+     "desk_patch":[{"id","paper_stopped","history_append"}]} atomar nach
+     state/paper/journal.json schreiben (temp-Datei + fsync + os.replace) - ab hier ist der
+     Tick entschieden (erst jetzt erscheinen Drift-Kill-Alarme auf stderr). Danach jede
+     Datei atomar anwenden (unabhaengig von KILL), den desk-Patch auf die AKTUELLE
+     desk.json anwenden (frisch lesen, nur paper_stopped setzen und den history-Eintrag
+     anhaengen, falls utc+reason noch nicht vorhanden; fehlende ID -> Hinweis, uebersprungen;
+     desk.json wird also nie mit einem alten Vollinhalt ueberschrieben - ein zwischendurch
+     laufender nightly verliert nichts) und das Journal loeschen. Ein Absturz
+     beim Anwenden wird beim naechsten Tick (oder von load_state) vollendet - Ledger,
+     Tageszustand und Positionslimit bleiben dadurch immer zueinander konsistent.
+     Entscheidung: der Tageszustand steht nur in portfolio.json (nicht zusaetzlich in jedem
+     Ledger) - das Journal macht den Commit aller Dateien atomar, eine Kopie waere redundant.
+     Dateien werden nur geschrieben, wenn sich ihr Inhalt aendert (Tick ohne neue Bars
+     schreibt nichts, auch kein Journal).
+
+Spaetere Leser (z. B. status in Phase 7b) nutzen load_state(cfg): wendet ein offenes
+Journal an und liefert desk, alle Ledger und das Portfolio in einem konsistenten Stand.
 
 Re-Optimierung: beim Anlegen und sobald T_close >= last_reopt_close_utc + reopt_days Tage:
 sweep.sweep (Plateau-Mitte, wie die Gates) auf einem NEUEN Bars-Objekt mit den Bars
@@ -63,8 +84,11 @@ Ledger-Felder zusaetzlich zum Vertrag (noetig fuer Equity und Einheits-Returns o
 erneutes Rechnen): last_price (Close der zuletzt verarbeiteten Bar), last_pos/prev_pos
 (tatsaechliche Paper-Position der letzten/vorletzten Bar, -1/0/+1), entry_blocked
 (null/"limit"/"equity": Einstieg blockiert - das Ereignis wird nur einmal geloggt),
-position.reason_entry, stop.close_utc. unit_returns-Eintraege tragen die close_utc der Bar t,
-zu der r[t] gehoert (Index wie engine.unit_returns); bekannt wird r[t] erst mit Bar t+1.
+position.reason_entry. unit_returns-Eintraege tragen die close_utc der Bar t, zu der r[t]
+gehoert (Index wie engine.unit_returns); bekannt wird r[t] erst mit Bar t+1.
+portfolio.json: {"schema", "capital", "last_tick_utc" (letzter Tick, der etwas gebucht hat),
+"day"}. Der Hinweis "verpasste Bars werden nachgeholt" wird rein informativ aus dem Abstand
+last_tick_utc -> jetzt abgeleitet, wenn ein Tick mehr als eine Bar je Strategie nachholt.
 """
 from __future__ import annotations
 
@@ -90,19 +114,22 @@ from . import sweep as _sweep
 from .config import tf_ms
 from .data import Bars
 from .net import DataError
-from .nightly import base_template, desk_path, load_desk, save_desk
+from .nightly import _plain, base_template, desk_path, load_desk
 
 __all__ = [
     "ACTIVE_STAGES",
+    "JOURNAL_SCHEMA",
     "KILL_TEXT",
     "LEDGER_SCHEMA",
     "PORTFOLIO_SCHEMA",
     "TickResult",
     "format_tick",
+    "journal_path",
     "ledger_filename",
     "ledger_path",
     "load_ledger",
     "load_portfolio",
+    "load_state",
     "paper_dir",
     "portfolio_equity",
     "portfolio_path",
@@ -116,6 +143,9 @@ LEDGER_SCHEMA = 1
 PORTFOLIO_SCHEMA = 1
 PAPER_DIRNAME = "paper"
 PORTFOLIO_FILENAME = "portfolio.json"
+JOURNAL_FILENAME = "journal.json"
+JOURNAL_SCHEMA = 1
+_JOURNAL_REL_RE = re.compile(r"paper/[A-Za-z0-9_-][A-Za-z0-9._-]*\.json")
 ACTIVE_STAGES = ("paper", "match", "live_small", "full")
 STATUS_ACTIVE = "active"
 STATUS_STOPPED = "stopped"
@@ -365,7 +395,7 @@ def _load_all_ledgers(cfg: Any) -> Dict[str, Dict[str, Any]]:
     if not pdir.is_dir():
         return out
     for path in sorted(pdir.glob("*.json")):
-        if path.name == PORTFOLIO_FILENAME:
+        if path.name in (PORTFOLIO_FILENAME, JOURNAL_FILENAME):
             continue
         led = _check_ledger(_read_json(path, "Ledger"), path)
         if path.name != ledger_filename(led["id"]):
@@ -392,8 +422,6 @@ def load_portfolio(cfg: Any) -> Optional[Dict[str, Any]]:
         _parse_iso(d["last_tick_utc"], "%s: last_tick_utc" % path)
     if d.get("day") is not None:
         risk.DayState.from_dict(d["day"])
-    if not isinstance(d.get("kill_seen", False), bool):
-        raise _bad(path, "kill_seen muss true/false sein")
     return d
 
 
@@ -402,6 +430,128 @@ def save_portfolio(cfg: Any, pf: Mapping[str, Any]) -> Path:
     path = portfolio_path(cfg)
     _atomic_write(path, _dump(dict(pf)))
     return path
+
+
+def journal_path(cfg: Any) -> Path:
+    """Commit-Journal eines Ticks: state/paper/journal.json (existiert nur waehrend des Commits)."""
+    return paper_dir(cfg) / JOURNAL_FILENAME
+
+
+def _desk_text(desk: Mapping[str, Any]) -> str:
+    """desk.json-Text im selben Format wie nightly.save_desk."""
+    return json.dumps(_plain(dict(desk)), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+
+
+def _check_desk_patch(patch: Any, path: Path) -> None:
+    if not isinstance(patch, list):
+        raise _bad(path, "Journal: desk_patch muss eine Liste sein")
+    for i, item in enumerate(patch):
+        ok = (isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]
+              and isinstance(item.get("paper_stopped"), dict)
+              and all(isinstance(item["paper_stopped"].get(k), str) for k in ("utc", "reason"))
+              and isinstance(item.get("history_append"), dict)
+              and all(isinstance(item["history_append"].get(k), str) for k in ("utc", "reason")))
+        if not ok:
+            raise _bad(path, "Journal: desk_patch[%d] ungueltig: %r" % (i, item))
+
+
+def _read_journal(cfg: Any) -> Optional[Dict[str, Any]]:
+    """Offenes Journal lesen und VOLLSTAENDIG pruefen; fehlt -> None; kaputt -> DataError.
+
+    Erlaubte Pfade: paper/<Name>.json (kein '..', nicht absolut, kein desk.json - dafuer gibt
+    es desk_patch); jeder Inhalt muss gueltiges JSON sein, Ledger muessen die Ledger-Pruefung
+    bestehen; desk_patch muss das erwartete Format haben.
+    """
+    path = journal_path(cfg)
+    if not path.exists():
+        return None
+    d = _read_json(path, "Journal")
+    if not isinstance(d, dict) or d.get("schema") != JOURNAL_SCHEMA or isinstance(d.get("schema"), bool):
+        raise _bad(path, "Journal mit unbekanntem Format/schema (unterstuetzt: %d)" % JOURNAL_SCHEMA)
+    _parse_iso(d.get("tick_utc"), "%s: tick_utc" % path)
+    files = d.get("files")
+    if not isinstance(files, dict):
+        raise _bad(path, "Journal ohne files-Objekt")
+    for rel, text in files.items():
+        if not isinstance(rel, str) or not _JOURNAL_REL_RE.fullmatch(rel) or rel == "paper/" + JOURNAL_FILENAME:
+            raise _bad(path, "Journal enthaelt unzulaessigen Pfad %r" % (rel,))
+        if not isinstance(text, str):
+            raise _bad(path, "Journal-Inhalt fuer %s ist kein Text" % rel)
+        try:
+            obj = json.loads(text)
+        except ValueError as exc:
+            raise _bad(path, "Journal-Inhalt fuer %s ist kein gueltiges JSON (%s)" % (rel, exc)) from None
+        if rel != "paper/" + PORTFOLIO_FILENAME:
+            led = _check_ledger(obj, Path(cfg.paths.state) / rel)
+            if rel != "paper/" + ledger_filename(led["id"]):
+                raise _bad(path, "Journal: Ledger %r passt nicht zum Pfad %s" % (led["id"], rel))
+        elif not isinstance(obj, dict):
+            raise _bad(path, "Journal-Inhalt fuer %s ist kein JSON-Objekt" % rel)
+    _check_desk_patch(d.get("desk_patch", []), path)
+    return d
+
+
+def _apply_desk_patch(cfg: Any, patch: List[Mapping[str, Any]], tick_utc: str) -> Tuple[List[Path], List[str]]:
+    """desk-Patch auf die AKTUELLE desk.json anwenden (idempotent); Rueckgabe (Pfade, Hinweise)."""
+    notes: List[str] = []
+    if not patch:
+        return [], notes
+    desk = load_desk(cfg)
+    changed = False
+    for item in patch:
+        entry = desk["strategies"].get(item["id"])
+        if not isinstance(entry, dict):
+            notes.append(_ascii("desk.json: Strategie %s fehlt inzwischen - paper_stopped nicht eingetragen"
+                                % item["id"]))
+            continue
+        if entry.get("paper_stopped") != item["paper_stopped"]:
+            entry["paper_stopped"] = dict(item["paper_stopped"])
+            changed = True
+        hist = entry.setdefault("history", [])
+        h = item["history_append"]
+        if not any(isinstance(x, dict) and x.get("utc") == h["utc"] and x.get("reason") == h["reason"]
+                   for x in hist):
+            hist.append(dict(h))
+            changed = True
+    if not changed:
+        return [], notes
+    desk["updated_utc"] = tick_utc
+    _atomic_write(desk_path(cfg), _desk_text(desk))
+    return [desk_path(cfg)], notes
+
+
+def _apply_journal(cfg: Any, journal: Mapping[str, Any]) -> Tuple[List[Path], List[str]]:
+    """Paper-Dateien atomar schreiben, desk-Patch anwenden, dann das Journal loeschen."""
+    state = Path(cfg.paths.state)
+    written: List[Path] = []
+    for rel, text in journal["files"].items():
+        p = state / rel
+        _atomic_write(p, text)
+        written.append(p)
+    desk_written, notes = _apply_desk_patch(cfg, list(journal.get("desk_patch") or []), journal["tick_utc"])
+    written.extend(desk_written)
+    try:
+        journal_path(cfg).unlink()
+    except FileNotFoundError:
+        pass
+    return written, notes
+
+
+def load_state(cfg: Any) -> Dict[str, Any]:
+    """Konsistenter Stand fuer Leser (paper-tick, spaeter status): offenes Journal anwenden.
+
+    Ein vorhandenes state/paper/journal.json stammt von einem entschiedenen, beim Anwenden
+    abgebrochenen Tick; es wird zuerst vollstaendig angewendet und geloescht (kaputt ->
+    DataError, nichts angewendet). Rueckgabe: {"desk", "ledgers" (ID -> Ledger, alle in
+    state/paper/), "portfolio" (dict oder None), "journal_applied" (geschriebene Pfade),
+    "journal_tick_utc" (oder None), "journal_notes" (Hinweise, z. B. fehlende desk-ID)}.
+    KILL wird hier NICHT geprueft (das macht run_tick vorher).
+    """
+    journal = _read_journal(cfg)
+    applied, notes = _apply_journal(cfg, journal) if journal is not None else ([], [])
+    return {"desk": load_desk(cfg), "ledgers": _load_all_ledgers(cfg), "portfolio": load_portfolio(cfg),
+            "journal_applied": applied, "journal_tick_utc": journal["tick_utc"] if journal is not None else None,
+            "journal_notes": notes}
 
 
 def unrealized_pnl(ledger: Mapping[str, Any], price: Optional[float] = None) -> float:
@@ -803,36 +953,61 @@ def _signal(cfg: Any, w: _Work, i: int, ledgers: Dict[str, Dict[str, Any]], day:
     res.trades_opened += 1
 
 
-def _unit_return(cfg: Any, w: _Work, i: int) -> None:
-    """Schritt 4: r der VORHERIGEN Bar mit der tatsaechlichen Paper-Position anhaengen."""
+def _unit_return(cfg: Any, w: _Work, i: int) -> bool:
+    """Schritt 4: r der VORHERIGEN Bar mit der tatsaechlichen Paper-Position anhaengen.
+
+    Rueckgabe: True, wenn ein Einheits-Return angehaengt wurde.
+    """
     led = w.ledger
     c_prev, c, s_prev, s_pp, t_prev = w.pending
     started = led["started_close_utc"]
+    appended = False
     # erst ab der ersten Paper-Bar (die Anlage-Bar selbst war nie gehandelt)
     if t_prev is not None and started is not None and t_prev >= started:
         r = float(drift.unit_return_step(c_prev, c, s_prev, s_pp, cfg.engine, led["tf"]))
         led["unit_returns"].append({"close_utc": t_prev, "r": r + 0.0})
+        appended = True
     led["prev_pos"] = int(s_prev)
     led["last_pos"] = _side(led)
     w.pending = None
+    return appended
+
+
+def _drift_step(cfg: Any, w: _Work, i: int, res: TickResult, stops: Dict[str, Tuple[str, str]],
+                alarms: List[str]) -> None:
+    """Schritt 5 je Bar: drift.check auf den bisherigen Einheits-Returns; Kill -> zum Close dieser Bar stoppen."""
+    led = w.ledger
+    dres = drift.check(led["unit_returns"], w.st.get("wf"), cfg.paper)
+    if not dres.kill:
+        return
+    reason = _ascii(dres.reason)
+    t_iso = _iso(int(w.tclose[i]))
+    if led.get("position"):
+        _close_position(led, float(w.close[i]), t_iso, "Drift-Kill: " + reason, cfg.engine.cost_per_side)
+        led["last_pos"] = 0
+        w.closed += 1
+        res.trades_closed += 1
+    led["status"] = STATUS_STOPPED
+    led["stop"] = {"utc": t_iso, "reason": reason, "z": None if dres.z is None else float(dres.z),
+                   "dd": float(dres.dd)}
+    _event(led, t_iso, "drift_kill", "Drift-Kill: %s - Strategie gestoppt (nur Paper)" % reason, res)
+    res.stopped.append(w.sid)
+    stops[w.sid] = (reason, str(w.stage))
+    alarms.append(drift.alarm_text(w.sid, dres))
 
 
 # ---------------------------------------------------------------------------
 # Tick
 # ---------------------------------------------------------------------------
-def _kill_abort(res: TickResult, shout: LogFn, written: Optional[List[Path]] = None) -> TickResult:
-    """KILL erkannt: nichts (weiter) schreiben, Exit 0."""
+def _kill_abort(res: TickResult, shout: LogFn) -> TickResult:
+    """KILL erkannt (vor Beginn oder vor der Schreibphase): nichts schreiben, Exit 0."""
     res.kill = True
     res.exit_code = 0
-    res.changed_files = list(written or [])
+    res.changed_files = []
     res.processed_bars = res.trades_opened = res.trades_closed = 0
-    res.events, res.stopped = [], []
+    res.events, res.stopped, res.notes = [], [], []
     res.strategies, res.equity, res.day, res.locked = [], None, None, False
-    if written:
-        msg = ("KILL aktiv (state/KILL) waehrend des Schreibens - paper-tick gestoppt, %d Datei(en) schon "
-               "geschrieben, der Rest nicht gebucht (jeder Ledger hat sein eigenes last_close_utc)" % len(written))
-    else:
-        msg = KILL_TEXT
+    msg = KILL_TEXT
     shout("!!! " + msg)
     res.notes.append(msg)
     res.notes.append(KILL_HINT)
@@ -857,7 +1032,7 @@ def run_tick(cfg: Any, *, bars_provider: Optional[BarsProvider] = None, now: Opt
     provider = bars_provider or _default_provider(now_ms)
     try:
         return _run(cfg, res, provider, now_ms, say, shout)
-    except (DataError, ValueError) as exc:
+    except (DataError, ValueError, OSError) as exc:
         res.errors.append(_ascii("%s: %s" % (type(exc).__name__, exc)))
         res.exit_code = 1
         return res
@@ -930,16 +1105,18 @@ def _summary(w: _Work) -> Dict[str, Any]:
 def _run(cfg: Any, res: TickResult, provider: BarsProvider, now_ms: int, say: LogFn, shout: LogFn) -> TickResult:
     pc = cfg.paper
     now_iso = _iso(now_ms)
-    desk = load_desk(cfg)
-    ledgers = _load_all_ledgers(cfg)
-    pf_old = load_portfolio(cfg)
+    state = load_state(cfg)  # wendet ein offenes Journal eines abgebrochenen Commits zuerst an
+    desk, ledgers, pf_old = state["desk"], state["ledgers"], state["portfolio"]
+    recovered: List[Path] = list(state["journal_applied"])
+    if state["journal_tick_utc"] is not None:
+        res.notes.append("offenes Journal des Ticks %s vollstaendig angewendet (%d Datei(en)) - der letzte "
+                         "Commit war unterbrochen" % (state["journal_tick_utc"], len(recovered)))
+    res.notes.extend(state["journal_notes"])
     capital = float(pf_old["capital"]) if pf_old else float(pc.capital)
     res.capital = capital
     if pf_old and capital != float(pc.capital):
         res.notes.append("Kapital laut portfolio.json %.2f weicht von der Config (%.2f) ab - der gespeicherte "
                          "Wert gilt" % (capital, float(pc.capital)))
-    if pf_old and pf_old.get("kill_seen"):
-        res.notes.append("KILL war aktiv - verpasste Bars werden jetzt nachgeholt")
     day = risk.DayState.from_dict(pf_old["day"]) if pf_old and pf_old.get("day") is not None else None
 
     # --- Auswahl: aktive Strategien + nur noch glattzustellende Ledger
@@ -993,6 +1170,13 @@ def _run(cfg: Any, res: TickResult, provider: BarsProvider, now_ms: int, say: Lo
             res.errors.append("%s: %s" % (_ascii(w.sid), w.error))
             say("%s: FEHLER %s" % (w.sid, w.error))
     by_id = {w.sid: w for w in works}
+    max_new = max((len(w.new_idx) for w in works if w.error is None), default=0)
+    if max_new > 1 and pf_old and pf_old.get("last_tick_utc"):
+        gap_h = (now_ms - _parse_iso(pf_old["last_tick_utc"], "portfolio.json: last_tick_utc")) / 3_600_000.0
+        res.notes.append("letzter gebuchter Tick vor %.1f h (%s) - bis zu %d verpasste Bars je Strategie werden "
+                         "nachgeholt" % (gap_h, pf_old["last_tick_utc"], max_new))
+    stops: Dict[str, Tuple[str, str]] = {}
+    alarms: List[str] = []
 
     # --- globale Zeitachse
     items = sorted(((int(w.tclose[i]), w.sid, i) for w in works if w.error is None for i in w.new_idx),
@@ -1003,8 +1187,11 @@ def _run(cfg: Any, res: TickResult, provider: BarsProvider, now_ms: int, say: Lo
         h = g
         while h < len(items) and items[h][0] == t_ms:
             h += 1
-        group = [(by_id[sid], i) for _, sid, i in items[g:h]]
+        # durch Drift-Kill gestoppte Strategien handeln nicht mehr (auch nicht im selben Tick)
+        group = [(by_id[sid], i) for _, sid, i in items[g:h] if by_id[sid].ledger["status"] == STATUS_ACTIVE]
         g = h
+        if not group:
+            continue
         eq_before = portfolio_equity(ledgers, None, capital)
         for w, i in group:
             _mark(cfg, w, i)
@@ -1017,84 +1204,56 @@ def _run(cfg: Any, res: TickResult, provider: BarsProvider, now_ms: int, say: Lo
                 _reoptimize(cfg, w, w.ledger, i, res)
             _signal(cfg, w, i, ledgers, day, capital, res)
         for w, i in group:
-            _unit_return(cfg, w, i)
+            if _unit_return(cfg, w, i) and w.mode == "active":
+                _drift_step(cfg, w, i, res, stops, alarms)
         res.processed_bars += len(group)
 
-    # --- Drift-Kill nach allen Bars
-    cps = cfg.engine.cost_per_side
-    stops: Dict[str, Tuple[str, str]] = {}
-    alarms: List[str] = []
-    for w in works:
-        led = w.ledger
-        if w.mode != "active" or w.error is not None or w.n_new == 0 or led["status"] != STATUS_ACTIVE:
-            continue
-        dres = drift.check(led["unit_returns"], w.st.get("wf"), pc)
-        if not dres.kill:
-            continue
-        reason = _ascii(dres.reason)
-        t_iso = led["last_close_utc"]
-        if led.get("position"):
-            _close_position(led, float(led["last_price"]), t_iso, "Drift-Kill: " + reason, cps)
-            led["last_pos"] = 0
-            w.closed += 1
-            res.trades_closed += 1
-        led["status"] = STATUS_STOPPED
-        led["stop"] = {"utc": now_iso, "close_utc": t_iso, "reason": reason,
-                       "z": None if dres.z is None else float(dres.z), "dd": float(dres.dd)}
-        _event(led, t_iso, "drift_kill", "Drift-Kill: %s - Strategie gestoppt (nur Paper)" % reason, res)
-        res.stopped.append(w.sid)
-        stops[w.sid] = (reason, str(w.stage))
-        alarms.append(drift.alarm_text(w.sid, dres))
-
-    # --- KILL erneut pruefen, dann schreiben (Ledger -> portfolio.json -> desk.json)
+    # --- Commit: KILL genau EINMAL pruefen; Journal schreiben (= entschieden), anwenden, loeschen
     if risk.kill_active(cfg):
         return _kill_abort(res, shout)
+    files: Dict[str, str] = {}
+    for sid in sorted(ledgers):
+        path = ledger_path(cfg, sid)
+        text = _dump(ledgers[sid])
+        if not _same_text(path, text):
+            files["%s/%s" % (PAPER_DIRNAME, path.name)] = text
+    pf_new = {"schema": PORTFOLIO_SCHEMA, "capital": capital, "last_tick_utc": now_iso,
+              "day": day.to_dict() if day is not None else None}
+    strip = lambda d: {k: v for k, v in d.items() if k != "last_tick_utc"}  # noqa: E731
+    if files or (pf_old is None and ledgers) or (pf_old is not None and strip(pf_old) != strip(pf_new)):
+        files["%s/%s" % (PAPER_DIRNAME, PORTFOLIO_FILENAME)] = _dump(pf_new)
+    desk_patch: List[Dict[str, Any]] = []
+    for sid in sorted(set(stops) | set(desk_fix)):
+        entry = desk_st.get(sid)
+        if not isinstance(entry, dict) or "paper_stopped" in entry:
+            continue
+        reason = stops[sid][0] if sid in stops else desk_fix[sid]
+        stage = entry.get("stage")
+        desk_patch.append({"id": sid, "paper_stopped": {"utc": now_iso, "reason": reason},
+                           "history_append": {"utc": now_iso, "from": stage, "to": stage,
+                                              "reason": "drift-kill: %s" % reason}})
     written: List[Path] = []
-    try:
-        for sid in sorted(ledgers):
-            path = ledger_path(cfg, sid)
-            text = _dump(ledgers[sid])
-            if _same_text(path, text):
-                continue
-            if risk.kill_active(cfg):
-                return _kill_abort(res, shout, written)
-            _atomic_write(path, text)
-            written.append(path)
-        pf_new = {"schema": PORTFOLIO_SCHEMA, "capital": capital, "last_tick_utc": now_iso,
-                  "day": day.to_dict() if day is not None else None, "kill_seen": False}
-        strip = lambda d: {k: v for k, v in d.items() if k != "last_tick_utc"}  # noqa: E731
-        if written or (pf_old is None and ledgers) or (pf_old is not None and strip(pf_old) != strip(pf_new)):
-            if risk.kill_active(cfg):
-                return _kill_abort(res, shout, written)
-            _atomic_write(portfolio_path(cfg), _dump(pf_new))
-            written.append(portfolio_path(cfg))
-        if stops or desk_fix:
-            if risk.kill_active(cfg):
-                return _kill_abort(res, shout, written)
-            fresh = load_desk(cfg)
-            changed = False
-            for sid in sorted(set(stops) | set(desk_fix)):
-                entry = fresh["strategies"].get(sid)
-                if not isinstance(entry, dict) or "paper_stopped" in entry:
-                    continue
-                reason = stops[sid][0] if sid in stops else desk_fix[sid]
-                stage = entry.get("stage")
-                entry["paper_stopped"] = {"utc": now_iso, "reason": reason}
-                entry.setdefault("history", []).append(
-                    {"utc": now_iso, "from": stage, "to": stage, "reason": "drift-kill: %s" % reason})
-                changed = True
-            if changed:
-                fresh["updated_utc"] = now_iso
-                save_desk(cfg, fresh)
-                written.append(desk_path(cfg))
-    except (OSError, DataError) as exc:
-        res.errors.append(_ascii("Schreibfehler (%s: %s) - %d Datei(en) schon geschrieben; der naechste Tick "
-                                 "holt den Rest nach, ohne doppelt zu buchen" % (type(exc).__name__, exc,
-                                                                                 len(written))))
-        res.exit_code = 1
-    res.changed_files = written
-    for text in alarms:
-        shout(text)
+    if files or desk_patch:
+        journal = {"schema": JOURNAL_SCHEMA, "tick_utc": now_iso, "files": files, "desk_patch": desk_patch}
+        try:
+            _atomic_write(journal_path(cfg), json.dumps(journal, ensure_ascii=False, allow_nan=False) + "\n")
+        except OSError as exc:
+            res.errors.append(_ascii("Schreibfehler vor dem Commit (%s: %s) - nichts gebucht; der naechste Tick "
+                                     "rechnet dieselben Bars neu" % (type(exc).__name__, exc)))
+            res.exit_code = 1
+        else:
+            for text in alarms:  # erst nach erfolgreichem Commit
+                shout(text)
+            try:
+                written, jnotes = _apply_journal(cfg, journal)
+                res.notes.extend(jnotes)
+            except (OSError, DataError) as exc:
+                res.errors.append(_ascii(
+                    "Schreibfehler beim Anwenden des Journals (%s: %s) - der Tick ist entschieden; der naechste "
+                    "paper-tick (oder load_state) wendet state/paper/journal.json vollstaendig an"
+                    % (type(exc).__name__, exc)))
+                res.exit_code = 1
+    res.changed_files = recovered + written
 
     # --- Zusammenfassung
     res.strategies.extend(_summary(w) for w in works)
