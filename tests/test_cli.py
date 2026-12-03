@@ -428,7 +428,7 @@ def test_research_load_error_partial(monkeypatch, tmp_path, capsys):
     fake = _fake_gates()
     _install_fake(monkeypatch, "gates", fake)
     code = cli.main(["research", "--symbols", "XXX", "BTC", "--train-days", "300", "--set", "gates.wf_min_days=30",
-                     "--strategy", "tsmom", "--root", str(tmp_path)])
+                     "--strategy", "tsmom", "--root", str(tmp_path), "--set", "registry.check=false"])
     cap = capsys.readouterr()
     assert code == 1
     assert calls == ["XXX", "BTC"] and [c[0] for c in fake.calls] == ["tsmom"]

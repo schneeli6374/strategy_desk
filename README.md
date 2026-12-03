@@ -116,6 +116,11 @@ sie in `state/registry.json`. Mapping beachtet Kilo-Ticker (z. B. HL `kPEPE` →
 `--show` zeigt die gespeicherte Registry offline, `--check SYMBOL` prüft offline (Exit 0 = auf beiden
 Börsen, 1 = nein).
 
+`backtest`, `research` und `nightly` prüfen bei echten Quellen (binance_perp, binance_spot, hyperliquid)
+vor jedem Lauf, ob das Symbol in der Registry steht (SPEC §2); sonst wird es übersprungen und als
+`FEHLER` gemeldet. Ohne gespeicherte Registry heißt es „zuerst: python -m strategy_desk registry“. Nur für
+Experimente abschaltbar mit `--set registry.check=false`. Synthetic- und CSV-Daten werden nicht geprüft.
+
 ```
 python -m strategy_desk registry
 python -m strategy_desk registry --check kPEPE

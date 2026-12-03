@@ -603,8 +603,9 @@ def run_backtest(
     name = cfg.lab.strategy
     fn, used, ignored = resolve_strategy(name, params)
     if bars is None:
-        from . import data
+        from . import data, registry
 
+        registry.require_tradable(symbol, cfg)  # SPEC §2; fehlt -> DataError
         bars = data.load_bars(symbol, cfg)
     pos = fn(bars, used)
     w = window_info(bars, cfg.lab.months)

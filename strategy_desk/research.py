@@ -271,8 +271,9 @@ def run_research(
         templates = [strategies.get(n) for n in resolve_templates(cfg)]
     objective = cfg.engine.objective
     if bars is None:
-        from . import data
+        from . import data, registry
 
+        registry.require_tradable(symbol, cfg)  # SPEC §2; fehlt -> DataError
         bars = data.load_bars(symbol, cfg)
     sym = str(getattr(bars, "symbol", None) or symbol)
     meta = getattr(bars, "meta", None) or {}

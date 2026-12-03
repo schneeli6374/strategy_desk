@@ -81,8 +81,8 @@ def test_survivor_no_warning_names_first_in_run_order():
              _rejected("ETH", "tsmom", 3, "WF-PF 1.04 < 1.10")]
     text = brief.render_brief(_run(), ideas)
     dec = _one_decision(text)
-    assert dec == ("Pruefe tsmom auf BTC (weitere: donchian auf ETH) und entscheide, ob es in Paper-Trading "
-                   "geht (promote kommt in Phase 7).")
+    assert dec == ("Pruefe tsmom auf BTC (weitere: donchian auf ETH) und verfolge es im Paper-Trading "
+                   "(python -m strategy_desk status).")
     assert "## Ueberlebende (2)" in text and "## Abgelehnt (2)" in text
     assert "- BTC | donchian | Gate 1 | PF 1.02 < 1.15" in text
     assert "- ETH | tsmom | Gate 3 | WF-PF 1.04 < 1.10" in text
@@ -99,7 +99,7 @@ def test_survivor_no_warning_names_first_in_run_order():
 
 def test_single_survivor_no_weitere():
     dec = _one_decision(brief.render_brief(_run(), [_survivor("BTC", "tsmom")]))
-    assert dec.startswith("Pruefe tsmom auf BTC und entscheide") and "weitere" not in dec
+    assert dec.startswith("Pruefe tsmom auf BTC und verfolge") and "weitere" not in dec
 
 
 def test_survivor_with_spec_warning():

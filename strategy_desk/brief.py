@@ -164,8 +164,8 @@ def decision(run: Dict[str, Any], ideas: Sequence[Dict[str, Any]]) -> str:
         more = ""
         if len(survivors) > 1:
             more = " (weitere: %s)" % ", ".join(_name(i) for i in survivors[1:])
-        return ("Pruefe %s auf %s%s und entscheide, ob es in Paper-Trading geht "
-                "(promote kommt in Phase 7)." % (_one_line(first.get("template")) or NA,
+        return ("Pruefe %s auf %s%s und verfolge es im Paper-Trading "
+                "(python -m strategy_desk status)." % (_one_line(first.get("template")) or NA,
                                                   _one_line(first.get("symbol")) or NA, more))
     if survivors:
         return ("Lauf war nicht SPEC-konform (%s): mit vollen Einstellungen wiederholen, "

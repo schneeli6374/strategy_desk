@@ -273,6 +273,28 @@ def exists(symbol: str, exchange: str, cfg: Config, reg: Optional[dict] = None) 
     return _find_entry(symbol, reg) is not None
 
 
+NET_SOURCES = ("binance_perp", "binance_spot", "hyperliquid")
+
+
+def require_tradable(symbol: str, cfg: Config, reg: Optional[dict] = None) -> None:
+    """SPEC §2: vor jedem Backtest pruefen, ob Ticker+Boerse existieren.
+
+    Nur fuer Netzquellen (synthetic/csv werden nicht geprueft) und nur bei
+    cfg.registry.check. Ticker fehlt -> DataError (Aufrufer ueberspringt das Symbol
+    und loggt); Registry-Datei fehlt -> DataError mit MISSING_MSG.
+    """
+    source = str(cfg.data.source)
+    if source not in NET_SOURCES or not getattr(cfg.registry, "check", True):
+        return
+    exchange = "hyperliquid" if source == "hyperliquid" else "binance"
+    if not exists(symbol, exchange, cfg, reg):
+        raise net.DataError(
+            "%s steht nicht in der Registry (Hyperliquid x Binance) - uebersprungen; "
+            "Registry neu aufbauen: python -m strategy_desk registry "
+            "(Pruefung abschalten nur fuer Experimente: --set registry.check=false)" % symbol
+        )
+
+
 def binance_symbol_for(symbol: str, cfg: Config) -> Optional[str]:
     """Binance-Symbol laut gespeicherter Registry; None bei fehlender/defekter Datei. Wirft nie."""
     try:

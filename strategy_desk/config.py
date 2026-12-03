@@ -104,6 +104,9 @@ class RegistryConfig:
     filename: str = "registry.json"     # liegt in state/
     # manuelle Zuordnung HL-Name -> Binance-Symbol (hat Vorrang vor der Heuristik)
     overrides: Dict[str, str] = field(default_factory=dict)
+    # SPEC §2: vor jedem Backtest/Research auf Netzquellen pruefen, ob der Ticker in der
+    # Registry steht (sonst Symbol ueberspringen). Nur fuer Experimente abschaltbar.
+    check: bool = True
 
 
 OBJECTIVES = ("pf", "sharpe")
@@ -148,7 +151,7 @@ class SweepConfig:
 
 @dataclass
 class GateConfig:
-    """SPEC §6: Schwellen der 4 Gates (Gate 3/4 folgen in Phase 4b)."""
+    """SPEC §6: Schwellen der 4 Gates."""
     wf_min_days: int = 365          # Walk-forward-Bereich mindestens 1 Jahr, sonst insufficient_data
     g1_min_pf: float = 1.15
     g1_min_sharpe: float = 0.8
@@ -217,7 +220,7 @@ class Config:
     research: ResearchConfig = field(default_factory=ResearchConfig)
     paper: PaperConfig = field(default_factory=PaperConfig)
     promo: PromoConfig = field(default_factory=PromoConfig)
-    # Platzhalter fuer spaetere Phasen (Flags laut SPEC §10 schon vorhanden)
+    # Lauf-Einstellungen (Flags laut SPEC §10)
     workers: int = 1
     train_days: int = 1460
     perm2: int = 1000

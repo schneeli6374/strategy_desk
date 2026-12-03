@@ -343,6 +343,7 @@ def test_loads_bars_when_not_given(monkeypatch):
 
     monkeypatch.setattr(data, "load_bars", load_bars)
     cfg = _cfg(templates=["tsmom"])
+    cfg.registry.check = False  # Registry-Pruefung hat eigene Tests
     res = run_research("eth", cfg, progress=False)
     assert calls == [("eth", cfg)] and res[0].symbol == "ETH"
 
@@ -356,8 +357,10 @@ def test_load_error_propagates(monkeypatch):
         raise DataError("keine Daten fuer XXX (URL https://x, HTTP-Status 404)")
 
     monkeypatch.setattr(data, "load_bars", load_bars)
+    cfg = _cfg(templates=["tsmom"])
+    cfg.registry.check = False
     with pytest.raises(DataError, match="HTTP-Status 404"):
-        run_research("XXX", _cfg(templates=["tsmom"]), progress=False)
+        run_research("XXX", cfg, progress=False)
 
 
 def test_log_callback(monkeypatch):
