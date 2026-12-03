@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import os
 import time
+import warnings
 import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -460,6 +461,24 @@ def _parse_time_column(col: pd.Series, path: Path) -> np.ndarray:
     return _dt_to_ms(pd.DatetimeIndex(ts))
 
 
+def _read_csv_exact(p: Path) -> pd.DataFrame:
+    """read_csv mit bitgenauem Float-Rueckweg (Cache muss deterministisch sein).
+
+    Der C-Parser ist nur mit float_precision="round_trip" exakt. Neuere pandas
+    markieren diese Option als veraltet (Warnung wird unterdrueckt); kennt pandas
+    sie nicht mehr, wird auf engine="python" ausgewichen (Python-float, ebenfalls exakt).
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)
+        warnings.simplefilter("ignore", DeprecationWarning)
+        try:
+            return pd.read_csv(p, encoding="utf-8-sig", float_precision="round_trip")
+        except (TypeError, ValueError) as exc:
+            if "float_precision" not in str(exc):
+                raise
+    return pd.read_csv(p, encoding="utf-8-sig", engine="python")
+
+
 def load_csv(path) -> pd.DataFrame:
     """Liest eine CSV mit Spalten t,o,h,l,c (+ optional v), UTF-8.
 
@@ -470,7 +489,7 @@ def load_csv(path) -> pd.DataFrame:
     if not p.is_file():
         raise DataError("CSV-Datei nicht gefunden: %s" % p)
     try:
-        raw = pd.read_csv(p, encoding="utf-8-sig", float_precision="round_trip")
+        raw = _read_csv_exact(p)
     except Exception as exc:  # leer, kaputt, falsche Kodierung
         raise DataError("CSV-Datei %s nicht lesbar: %s" % (p, exc))
     rename = {}

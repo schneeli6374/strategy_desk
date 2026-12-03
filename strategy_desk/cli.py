@@ -697,12 +697,14 @@ def cmd_research(args: argparse.Namespace, cfg: Config) -> int:
     results = []
     failed = 0
     failed_symbols = []
+    failed_reasons = {}
     for sym in cfg.data.symbols:
         try:
             res = research.run_research(sym, cfg, log=err)
         except DataError as exc:
             failed += 1
             failed_symbols.append(sym)
+            failed_reasons[sym] = str(exc)
             err("FEHLER %s: %s" % (sym, exc))
             continue
         out("")
@@ -728,6 +730,7 @@ def cmd_research(args: argparse.Namespace, cfg: Config) -> int:
         "symbols": list(cfg.data.symbols),
         "templates": list(names),
         "failed_symbols": failed_symbols,  # Laden fehlgeschlagen -> im Brief/Dashboard sichtbar
+        "failed_reasons": failed_reasons,
     }
     if not _write_outputs(cfg, results, run_meta):
         return EXIT_ERROR

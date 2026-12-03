@@ -43,8 +43,8 @@ pip install -r requirements.txt
 
 **(a) Selbsttest** – prüft die 6 Pflichttests aus SPEC §11 (Kausalität, Permutations-Invarianten,
 Buchhaltung, Null-Test, Plant-Test, Walk-forward ohne Überlappung). Läuft ohne pytest und ohne Netz;
-die Standardversion (reduzierte Permutationen) dauert wenige Minuten, `--full` ist die volle, deutlich
-langsamere Version:
+die Standardversion (reduzierte Permutationen) dauert am PC etwa 15 s (auf dem iPad länger), `--full`
+ist die volle, langsamere Version (am PC unter 1 Minute):
 
 ```
 python -m strategy_desk selftest
@@ -120,6 +120,7 @@ Börsen, 1 = nein).
 vor jedem Lauf, ob das Symbol in der Registry steht (SPEC §2); sonst wird es übersprungen und als
 `FEHLER` gemeldet. Ohne gespeicherte Registry heißt es „zuerst: python -m strategy_desk registry“. Nur für
 Experimente abschaltbar mit `--set registry.check=false`. Synthetic- und CSV-Daten werden nicht geprüft.
+`fetch` gibt in diesem Fall nur eine `WARNUNG` aus und lädt trotzdem.
 
 ```
 python -m strategy_desk registry
@@ -162,7 +163,9 @@ Schickt jedes gewählte Template (`--strategy tsmom` oder Komma-Liste, Standard:
 Gate 1–4, Abbruch beim ersten Durchfall. `--objective pf|sharpe` (Standard pf). Schreibt
 `results/<UTC-Datum>/results.jsonl` (wird nur angehängt), `dashboard.html` und `brief.md`.
 `--rebuild PFAD` erzeugt Dashboard und Brief aus einer vorhandenen `results.jsonl` neu, ohne zu rechnen
-(`--run-id ID` wählt einen früheren Lauf).
+(`--run-id ID` wählt einen früheren Lauf). Dashboard und Brief zeigen immer den letzten Lauf des Tages,
+auch wenn er fehlschlug (z. B. Registry fehlt); frühere Läufe bleiben in `results.jsonl` und lassen sich
+mit `--rebuild … --run-id ID` wiederherstellen.
 
 ```
 python -m strategy_desk research --symbols BTC --tf 4h --perm2 1000 --perm4 200 --workers 4
@@ -432,7 +435,8 @@ python -m strategy_desk recheck --scheduler
 | Re-Check | sonntags 20:00 (`/SC WEEKLY /D SUN /ST 20:00`) | `0 20 * * 0` | `run_recheck.bat` / `run_recheck.sh` |
 
 Die Wrapper wechseln in den Projektordner, hängen stdout+stderr an `logs/<job>_<YYYY-MM-DD>.log` an
-(Kopf/Fuß mit Zeitstempel und Exit-Code) und reichen den Exit-Code durch. Optionen werden an den Befehl
+(Kopf/Fuß mit Zeitstempel und Exit-Code) und reichen den Exit-Code durch. Die Logs liegen immer im
+`logs/`-Ordner des Repos, auch wenn `--root` übergeben wird. Optionen werden an den Befehl
 weitergegeben, z. B. `sh run_nightly.sh --symbols BTC ETH SOL --tf 4h`.
 
 - **Windows**: Befehle in `cmd.exe` ausführen; der PC muss an sein und darf nicht im Ruhezustand sein

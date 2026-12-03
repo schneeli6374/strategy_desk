@@ -458,6 +458,7 @@ def build_run_record(cfg: Any, results: Sequence[Any], run_meta: Optional[Mappin
         "n_ideas_oos": sum(1 for r in results if bool(getattr(r, "oos_used", False))),
         "multiple_testing": mt,
         "failed_symbols": [str(s) for s in (meta.get("failed_symbols") or [])],
+        "failed_reasons": {str(k): str(v) for k, v in dict(meta.get("failed_reasons") or {}).items()},
         "version": str(__version__),
     }
 

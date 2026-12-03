@@ -187,3 +187,11 @@ def test_free_text_html_masked(tmp_path):
     assert "<script>" not in text and "<img" not in text
     assert "Trend &lt;script&gt;alert(1)&lt;/script&gt; &amp; mehr" in text
     assert "Haendler &lt;img src=x onerror=alert(1)&gt;" in text
+
+
+def test_failed_symbol_reason_in_brief():
+    run = _run(failed_symbols=["DOGE", "XXX"],
+               failed_reasons={"DOGE": "DOGE steht nicht in der Registry\n(Hyperliquid x Binance)"})
+    text = brief.render_brief(run, [_survivor("BTC", "tsmom", 1.2)])
+    assert "- Fehler: DOGE uebersprungen: DOGE steht nicht in der Registry (Hyperliquid x Binance)" in text
+    assert "- Fehler: XXX konnte nicht geladen werden." in text

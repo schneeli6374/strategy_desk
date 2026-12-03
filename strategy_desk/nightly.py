@@ -485,12 +485,14 @@ def run_nightly(
 
     bars_by: Dict[str, Any] = {}
     failed_symbols: List[str] = []
+    failed_reasons: Dict[str, str] = {}
     for sym in checked:
         try:
             bars = data.load_bars(sym, cfg)
         except Exception as exc:
             text = "Daten nicht ladbar: %s" % _exc_text(exc)
             failed_symbols.append(sym)
+            failed_reasons[sym] = _exc_text(exc)
             res.errors.append("%s: %s" % (sym, text))
             skip(sym, text)
             continue
@@ -579,6 +581,7 @@ def run_nightly(
         "symbols": symbols,
         "templates": templates_run,
         "failed_symbols": failed_symbols,
+        "failed_reasons": failed_reasons,
     }
     extra_run = {
         "ideas_source": getattr(ideaset, "source", None),

@@ -264,8 +264,13 @@ def _hint_lines(run: Dict[str, Any], ideas: Sequence[Dict[str, Any]]) -> List[st
     if isinstance(mt, dict) and any(_is_num(v) and float(v) >= 2 for v in mt.values()):
         lines.append("- Achtung: mindestens ein OOS-Fenster wurde mehrfach benutzt - jeder weitere Test auf "
                      "denselben Daten erhoeht die Zufallstreffer-Gefahr (SPEC 13).")
+    reasons = run.get("failed_reasons") if isinstance(run.get("failed_reasons"), dict) else {}
     for sym in _list(run.get("failed_symbols")):
-        lines.append("- Fehler: %s konnte nicht geladen werden." % sym)
+        why = _one_line(reasons.get(sym)) if reasons.get(sym) else ""
+        if why:
+            lines.append("- Fehler: %s uebersprungen: %s" % (sym, why))
+        else:
+            lines.append("- Fehler: %s konnte nicht geladen werden." % sym)
     for i in ideas:
         if is_insufficient(i):
             lines.append("- insufficient_data: %s | %s | %s" % (_one_line(i.get("symbol")) or NA,
