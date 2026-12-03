@@ -459,3 +459,22 @@ def test_cli_help_examples(capsys):
     assert 'kill --reason "Wartung"' in capsys.readouterr().out
     for n in ("promote", "kill", "unkill"):
         assert n not in cli.PLACEHOLDERS
+
+
+# ---- Pruefer 7b: Freigabe nur ausdruecklich
+@pytest.mark.parametrize("flag", ["--a", "--appr", "--approv"])
+def test_cli_rejects_abbreviated_approve(flag, capsys):
+    from strategy_desk import cli
+    assert cli.main(["promote", "--strategy", "X", flag]) == 2
+
+
+@pytest.mark.parametrize("bad", ["false", "0", "yes", 1, 0, None])
+def test_promote_requires_real_bool(tmp_path, bad):
+    from strategy_desk import promote as P
+    from strategy_desk.config import Config
+    cfg = Config()
+    cfg.paths.root = tmp_path
+    with pytest.raises(TypeError):
+        P.promote(cfg, "X", approve=bad)
+    with pytest.raises(TypeError):
+        P.promote(cfg, "X", retire=bad)

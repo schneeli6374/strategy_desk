@@ -381,6 +381,7 @@ def build_parser() -> argparse.ArgumentParser:
                     "fuer Krypto-Perpetuals (Hyperliquid).",
         epilog=_main_epilog(),
         formatter_class=fmt,
+        allow_abbrev=False,  # keine abgekuerzten Flags (z. B. --a fuer --approve)
     )
     from . import __version__
 
@@ -396,7 +397,7 @@ def build_parser() -> argparse.ArgumentParser:
         desc = COMMANDS[name][0]
         return sub.add_parser(
             name, help=desc, description=desc, epilog=_epilog(name),
-            formatter_class=fmt, parents=parents, **extra,
+            formatter_class=fmt, parents=parents, allow_abbrev=False, **extra,
         )
 
     p = add("registry", [root_p])

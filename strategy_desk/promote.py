@@ -309,6 +309,11 @@ def promote(cfg: Any, sid: str, approve: bool = False, retire: bool = False, rea
     Erfolg -> history-Eintrag {"utc","from","to","reason","by"}, stage_since_utc, desk.json
     atomar ueber nightly.save_desk; exit_code 0. Kaputte Dateien -> DataError.
     """
+    # Freigabe nur ausdruecklich: approve/retire muessen echte bool sein ("false", 1 usw. -> Fehler)
+    if approve is not True and approve is not False:
+        raise TypeError("approve muss True oder False sein, nicht %r" % (approve,))
+    if retire is not True and retire is not False:
+        raise TypeError("retire muss True oder False sein, nicht %r" % (retire,))
     t = _now(now)
     now_iso = _iso(t)
     sid = str(sid)
