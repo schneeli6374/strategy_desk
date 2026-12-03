@@ -611,6 +611,9 @@ def _default_provider(now_ms: int) -> BarsProvider:
             c.data.source = str(st["source"])
         if st.get("tf"):
             c.data.tf = str(st["tf"])
+        # Cache immer als abgelaufen behandeln -> inkrementell ab der letzten Kerze nachladen;
+        # sonst saehe ein stuendlicher Tick bis zu cache_hours (12 h) lang keine neuen Bars.
+        c.data.cache_hours = 0.0
         return load_bars(str(st["symbol"]), c, now_ms=now_ms)
 
     return provider

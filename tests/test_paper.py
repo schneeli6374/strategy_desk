@@ -553,3 +553,14 @@ def test_paper_never_imports_live():
     assert not any(m == "live" or m.endswith(".live") for m in mods)
     code = "import sys, strategy_desk.paper; sys.exit(1 if 'strategy_desk.live' in sys.modules else 0)"
     assert subprocess.run([sys.executable, "-c", code], cwd=str(ROOT)).returncode == 0
+
+
+def test_default_provider_uses_entry_source_on_cfg_copy(cfg):
+    cfg.data.synthetic_bars = 200
+    write_desk(cfg, [entry("syn", "BTC", template="tsmom", params={"n": 20})])  # source synthetic, tf 4h
+    assert cfg.data.source == "binance_perp"
+    res = paper.run_tick(cfg, now=datetime(2026, 2, 1, tzinfo=timezone.utc), alarm=lambda _t: None)
+    assert res.exit_code == 0 and res.errors == []
+    led = ledger(cfg, "syn")
+    assert led["last_close_utc"] == "2026-01-01T00:00:00Z" and led["source"] == "synthetic"
+    assert cfg.data.source == "binance_perp" and cfg.data.cache_hours == 12.0  # Original unveraendert
